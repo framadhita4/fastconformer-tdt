@@ -247,6 +247,135 @@ def test_hydra_data_config_has_corpus_weights():
     assert TrainConfig().corpus_weights is None
 
 
+def test_chunked_tdt_backward_matches_unchunked_grads():
+    import contextlib
+    from fastconformer_tdt.models.tdt import FastConformerTDT
+
+    torch.manual_seed(0)
+    model_cfg = FastConformerTDTConfig(
+        num_layers=2,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=16,
+        conv_kernel_size=5,
+        pred_dim=32,
+        pred_num_layers=2,
+        pred_num_heads=2,
+        pred_head_dim=16,
+        gdn_g_rank=8,
+        joint_dim=32,
+        vocab_size=32,
+        attention_block_size=16,
+        pred_attn_window_size=8,
+        block_dropout=0.0,
+        ffn_hidden_dropout=0.0,
+        output_dropout=0.0,
+        joint_dropout=0.0,
+    )
+    feats = torch.randn(5, 24, model_cfg.input_dim)
+    feat_lens = torch.tensor([24, 18, 12, 20, 10], dtype=torch.long)
+    targets = torch.randint(1, model_cfg.vocab_size, (5, 7), dtype=torch.long)
+    tgt_lens = torch.tensor([7, 4, 2, 5, 3], dtype=torch.long)
+
+    class _FakeScaled:
+        def __init__(self, tensor, scale):
+            self._t = tensor * scale
+
+        def backward(self):
+            self._t.backward()
+
+    class _FakeScaler:
+        def __init__(self, scale):
+            self._scale = scale
+
+        def scale(self, loss):
+            return _FakeScaled(loss, self._scale)
+
+    class _FakeFabric:
+        def __init__(self, scale=None):
+            self.sync_flags = []
+            self.strategy = types.SimpleNamespace(
+                precision=types.SimpleNamespace(
+                    scaler=_FakeScaler(scale) if scale is not None else None,
+                    forward_context=contextlib.nullcontext,
+                )
+            )
+
+        @contextlib.contextmanager
+        def no_backward_sync(self, module, enabled=True):
+            self.sync_flags.append(bool(enabled))
+            yield
+
+        def backward(self, loss):
+            scaler = self.strategy.precision.scaler
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+
+    for reduction in ("mean", "sum"):
+        ref_model = FastConformerTDT(model_cfg)
+        ref_out = ref_model.compute_loss(
+            feats, feat_lens, targets, tgt_lens, tdt_chunk_size=None, reduction=reduction
+        )
+        ref_loss = ref_out["loss"] / 3.0
+        ref_loss.backward()
+        ref_grads = {
+            name: p.grad.detach().clone()
+            for name, p in ref_model.named_parameters()
+            if p.grad is not None
+        }
+
+        for chunk_size in (1, 2):
+            chk_model = FastConformerTDT(model_cfg)
+            chk_model.load_state_dict(ref_model.state_dict())
+            fabric = _FakeFabric(scale=None)
+            chk_loss = train_tdt_mod._forward_backward_tdt_chunked(
+                fabric=fabric,
+                model=chk_model,
+                feats=feats,
+                feat_lens=feat_lens,
+                targets=targets,
+                tgt_lens=tgt_lens,
+                tdt_chunk_size=chunk_size,
+                reduction=reduction,
+                grad_accum=3,
+                is_no_sync=False,
+            )
+            assert abs(chk_loss - float(ref_loss.item())) < 1e-5
+            # Intermediate chunks must stay no_sync=True; last chunk and enc/dec backward sync (False).
+            assert fabric.sync_flags[-2:] == [False, False]
+            assert all(flag is True for flag in fabric.sync_flags[:-2])
+            for name, ref_g in ref_grads.items():
+                chk_g = dict(chk_model.named_parameters())[name].grad
+                assert chk_g is not None, f"Missing grad for {name}"
+                assert torch.allclose(chk_g, ref_g, atol=1e-4, rtol=1e-4), f"Grad mismatch for {name}"
+
+    # Verify GradScaler scale factor propagates equally to encoder, decoder, and joint params.
+    scaled_model = FastConformerTDT(model_cfg)
+    scaled_model.load_state_dict(ref_model.state_dict())
+    scale_factor = 16.0
+    fabric_scaled = _FakeFabric(scale=scale_factor)
+    train_tdt_mod._forward_backward_tdt_chunked(
+        fabric=fabric_scaled,
+        model=scaled_model,
+        feats=feats,
+        feat_lens=feat_lens,
+        targets=targets,
+        tgt_lens=tgt_lens,
+        tdt_chunk_size=2,
+        reduction="sum",
+        grad_accum=3,
+        is_no_sync=False,
+    )
+    for name, ref_g in ref_grads.items():
+        chk_g = dict(scaled_model.named_parameters())[name].grad
+        assert chk_g is not None, f"Missing scaled grad for {name}"
+        assert torch.allclose(chk_g, ref_g * scale_factor, atol=1e-3, rtol=1e-4), (
+            f"Scaled grad mismatch for {name}"
+        )
+
+
 def test_missing_data_sources_fail_fast():
     model_cfg = FastConformerTDTConfig(vocab_size=32)
     train_cfg = TrainConfig.mini_50h()

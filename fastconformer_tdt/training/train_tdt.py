@@ -1,11 +1,13 @@
 """Lightning Fabric DDP training entrypoint for FastConformer-TDT (~48.42M, fp16)."""
 
 import argparse
+import contextlib
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
@@ -15,6 +17,7 @@ from fastconformer_tdt.data.lhotse import build_lhotse_dataloader, has_lhotse_so
 from fastconformer_tdt.data.samplers import BalancedDurationBatchSampler
 from fastconformer_tdt.data.streaming import WebDatasetTarStreamDataset
 from fastconformer_tdt.models.tdt import FastConformerTDT
+from fastconformer_tdt.models.tdt_loss import tdt_loss_fp32
 from fastconformer_tdt.preprocessing.audio import load_audio_bank
 from fastconformer_tdt.preprocessing.text import IndonesianBPETokenizer
 from fastconformer_tdt.training.checkpoint import (
@@ -272,6 +275,142 @@ def _build_train_loader(
     )
 
 
+def _forward_backward_tdt_chunked(
+    *,
+    fabric: Any,
+    model: nn.Module,
+    feats: torch.Tensor,
+    feat_lens: torch.Tensor,
+    targets: torch.Tensor,
+    tgt_lens: torch.Tensor,
+    tdt_chunk_size: Optional[int],
+    reduction: str,
+    grad_accum: int,
+    is_no_sync: bool,
+) -> float:
+    """Run forward + backward under Fabric autocast with true 1-pass chunked TDT backward.
+
+    When `batch_size > tdt_chunk_size`, each chunk runs `joint + tdt_loss_fp32` and calls
+    `backward()` immediately before moving to the next chunk, freeing `(cB, cT, cU+1, V)` logits
+    while accumulating identical gradients into `enc_out`/`pred_out` and `joint` parameters
+    (zero recomputation).
+    """
+    raw_model = unwrap_module(model)
+    precision = getattr(getattr(fabric, "strategy", None), "precision", None)
+    scaler = getattr(precision, "scaler", None)
+
+    def _make_fwd_ctx():
+        if precision is not None and hasattr(precision, "forward_context"):
+            return precision.forward_context()
+        return contextlib.nullcontext()
+
+    batch_size = int(feats.shape[0])
+    use_chunked = (
+        tdt_chunk_size is not None
+        and tdt_chunk_size > 0
+        and batch_size > tdt_chunk_size
+        and reduction in ("mean", "sum")
+    )
+
+    if not use_chunked:
+        with fabric.no_backward_sync(model, enabled=is_no_sync):
+            with _make_fwd_ctx():
+                out = raw_model.compute_loss(
+                    feats,
+                    feat_lens,
+                    targets,
+                    tgt_lens,
+                    tdt_chunk_size=tdt_chunk_size,
+                    reduction=reduction,
+                )
+            loss = out["loss"] / float(grad_accum)
+            fabric.backward(loss)
+            return float(loss.detach().item())
+
+    # 1. Encode and run prediction network once under Fabric autocast.
+    with _make_fwd_ctx():
+        enc_out, enc_lens = raw_model.encode(feats, feat_lens)
+        bos = torch.full(
+            (batch_size, 1), raw_model.cfg.blank_id, device=targets.device, dtype=targets.dtype
+        )
+        decoder_in = torch.cat([bos, targets], dim=1)
+        pred_out = raw_model.decoder(decoder_in, lengths=tgt_lens + 1)
+
+    if reduction == "mean":
+        valid_count = max(1, int((enc_lens > 0).sum().item()))
+        loss_divisor = float(valid_count * grad_accum)
+    else:
+        loss_divisor = float(grad_accum)
+
+    enc_grad = torch.zeros_like(enc_out) if enc_out.requires_grad else None
+    pred_grad = torch.zeros_like(pred_out) if pred_out.requires_grad else None
+    total_loss_val = 0.0
+
+    chunk_starts = list(range(0, batch_size, int(tdt_chunk_size)))
+    last_chunk_idx = len(chunk_starts) - 1
+
+    # 2. Run joint + TDT loss + backward per chunk so logits are freed before the next chunk.
+    for chunk_idx, start in enumerate(chunk_starts):
+        end = min(batch_size, start + int(tdt_chunk_size))
+        is_last_chunk = chunk_idx == last_chunk_idx
+
+        c_enc_lens = enc_lens[start:end]
+        c_tgt_lens = tgt_lens[start:end]
+        c_max_t = max(1, int(c_enc_lens.max().item())) if c_enc_lens.numel() > 0 else 1
+        c_max_t = min(c_max_t, enc_out.shape[1])
+        c_max_u = int(c_tgt_lens.max().item()) if c_tgt_lens.numel() > 0 else 0
+        c_max_u = min(c_max_u, targets.shape[1])
+
+        c_enc = enc_out[start:end, :c_max_t, :].detach().requires_grad_(enc_out.requires_grad)
+        c_pred = pred_out[start:end, : c_max_u + 1, :].detach().requires_grad_(pred_out.requires_grad)
+        c_tgt = targets[start:end, :c_max_u]
+
+        chunk_no_sync = is_no_sync or (not is_last_chunk)
+        with fabric.no_backward_sync(model, enabled=chunk_no_sync):
+            with _make_fwd_ctx():
+                c_tok, c_dur = raw_model.joint(c_enc, c_pred)
+                c_loss_sum = tdt_loss_fp32(
+                    token_logits=c_tok,
+                    duration_logits=c_dur,
+                    targets=c_tgt,
+                    enc_lengths=c_enc_lens,
+                    target_lengths=c_tgt_lens,
+                    durations=raw_model.cfg.durations,
+                    blank_id=raw_model.cfg.blank_id,
+                    fastemit_lambda=raw_model.cfg.fastemit_lambda,
+                    reduction="sum",
+                )
+            c_loss_scaled = c_loss_sum / loss_divisor
+            total_loss_val += float(c_loss_scaled.detach().item())
+
+            if scaler is not None:
+                scaler.scale(c_loss_scaled).backward()
+            else:
+                c_loss_scaled.backward()
+
+        if enc_grad is not None and c_enc.grad is not None:
+            enc_grad[start:end, :c_max_t, :] += c_enc.grad
+        if pred_grad is not None and c_pred.grad is not None:
+            pred_grad[start:end, : c_max_u + 1, :] += c_pred.grad
+
+        del c_tok, c_dur, c_loss_sum, c_loss_scaled, c_enc, c_pred
+
+    # 3. Backprop accumulated (and already GradScaler-scaled) grads through encoder/decoder once.
+    out_tensors: List[torch.Tensor] = []
+    grad_tensors: List[torch.Tensor] = []
+    if enc_grad is not None:
+        out_tensors.append(enc_out)
+        grad_tensors.append(enc_grad)
+    if pred_grad is not None:
+        out_tensors.append(pred_out)
+        grad_tensors.append(pred_grad)
+    if out_tensors:
+        with fabric.no_backward_sync(model, enabled=is_no_sync):
+            torch.autograd.backward(out_tensors, grad_tensors)
+
+    return total_loss_val
+
+
 def _run_training(
     fabric: Any,
     model_cfg: FastConformerTDTConfig,
@@ -489,19 +628,19 @@ def _run_training(
                 step_utts += int(wavs.shape[0])
 
                 is_no_sync = accum_idx < grad_accum - 1
-                with fabric.no_backward_sync(model, enabled=is_no_sync):
-                    feats, feat_lens = frontend(wavs, wav_lens)
-                    out = unwrap_module(model).compute_loss(
-                        feats,
-                        feat_lens,
-                        targets,
-                        tgt_lens,
-                        tdt_chunk_size=train_cfg.tdt_chunk_size,
-                        reduction=train_cfg.tdt_reduction,
-                    )
-                    loss = out["loss"] / float(grad_accum)
-                    fabric.backward(loss)
-                    step_loss_val += float(loss.item())
+                feats, feat_lens = frontend(wavs, wav_lens)
+                step_loss_val += _forward_backward_tdt_chunked(
+                    fabric=fabric,
+                    model=model,
+                    feats=feats,
+                    feat_lens=feat_lens,
+                    targets=targets,
+                    tgt_lens=tgt_lens,
+                    tdt_chunk_size=train_cfg.tdt_chunk_size,
+                    reduction=train_cfg.tdt_reduction,
+                    grad_accum=grad_accum,
+                    is_no_sync=is_no_sync,
+                )
 
             grad_norm_val: Optional[float] = None
             if train_cfg.grad_clip_norm and train_cfg.grad_clip_norm > 0.0:
