@@ -805,7 +805,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Maximum number of periodic `step_*.pt` checkpoints to keep (0 disables step_*.pt copies).",
     )
     p.add_argument("--val_max_samples", type=int, default=None)
-    p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--comet", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--comet_project", type=str, default=None)
     p.add_argument("--comet_workspace", type=str, default=None)
