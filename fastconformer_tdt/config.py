@@ -168,7 +168,7 @@ class TrainConfig:
     num_workers: int = 2
     pin_memory: bool = True
     lhotse_num_buckets: int = 10
-    lhotse_buffer_size: int = 20000
+    lhotse_buffer_size: int = 2000
     lhotse_shuffle_shards: bool = True
     corpus_weights: Optional[str] = None
     text_mode: str = "pnc"

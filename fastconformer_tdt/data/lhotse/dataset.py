@@ -34,8 +34,8 @@ def build_lhotse_dynamic_sampler(
     num_buckets: int = 10,
     shuffle: bool = True,
     drop_last: bool = False,
-    buffer_size: int = 20000,
-    num_cuts_for_bins_estimate: int = 10000,
+    buffer_size: int = 2000,
+    num_cuts_for_bins_estimate: int = 2000,
     duration_bins: Optional[List[float]] = None,
     rank: Optional[int] = None,
     world_size: Optional[int] = None,
@@ -230,7 +230,7 @@ def build_lhotse_dataloader(
     noise_snr_range: Tuple[float, float] = (-5.0, 20.0),
     noise_bank: Optional[List[torch.Tensor]] = None,
     num_buckets: int = 10,
-    buffer_size: int = 20000,
+    buffer_size: int = 2000,
     shuffle: bool = True,
     shuffle_shards: bool = True,
     num_workers: int = 0,
@@ -270,7 +270,7 @@ def build_lhotse_dataloader(
         numbers_to_words=numbers_to_words,
     )
     cuts_for_bins = None
-    if shar_dir is not None and not cuts_path and not recordings_path:
+    if shuffle and shar_dir is not None and not cuts_path and not recordings_path:
         cuts_only = load_lhotse_cuts(
             shar_dir=shar_dir,
             split_for_dataloading=False,

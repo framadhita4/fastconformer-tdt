@@ -61,7 +61,7 @@ def build_val_batches(
             filter_ctc_invalid=False,
             tokenizer=tokenizer,
             num_buckets=getattr(train_cfg, "lhotse_num_buckets", 10),
-            buffer_size=getattr(train_cfg, "lhotse_buffer_size", 20000),
+            buffer_size=min(256, getattr(train_cfg, "lhotse_buffer_size", 2000)),
             shuffle=False,
             shuffle_shards=False,
             num_workers=0,

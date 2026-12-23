@@ -70,6 +70,20 @@ def _parse_content_range(header_val: Optional[str]) -> Tuple[Optional[int], Opti
     return (int(start_s) if start_s else None), total
 
 
+def _parse_retry_after_sec(headers: Any) -> Optional[float]:
+    """Parse numeric HTTP `Retry-After` header (seconds), clamped to `[1.0, 60.0]`."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return max(1.0, min(60.0, val))
+
+
 def _is_retryable_stream_error(exc: BaseException) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in _RETRYABLE_HTTP_CODES
@@ -199,7 +213,12 @@ class _ResumableHTTPStream(io.RawIOBase):
                     continue
                 if not _is_retryable_stream_error(exc) or attempt >= self.max_retries:
                     raise
-                delay = min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
+                retry_after = _parse_retry_after_sec(exc.headers) if exc.code in (429, 503) else None
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
+                )
                 if not _is_hf_shar_quiet():
                     print(
                         f"[HF Shar] HTTP {exc.code} at offset={self.offset}; retrying in {delay:.1f}s "

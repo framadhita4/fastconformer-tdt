@@ -4,6 +4,7 @@ import glob
 import inspect
 import os
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from fastconformer_tdt.data.lhotse.common import (
@@ -43,17 +44,39 @@ def _parse_corpus_weights(
     return parts
 
 
+_SHAR_STATS_CACHE_LOCK = threading.Lock()
+_SHAR_STATS_CACHE: Dict[str, Tuple[int, float]] = {}
+
+
+def clear_shar_stats_cache() -> None:
+    """Clear in-process cache of `inspect_shar_stats()` results."""
+    with _SHAR_STATS_CACHE_LOCK:
+        _SHAR_STATS_CACHE.clear()
+
+
 def inspect_shar_stats(shar_dir: str) -> Tuple[int, float]:
     """Count cuts and total audio seconds in a local or `hf://` Lhotse Shar location without reading `.tar` audio."""
+    cache_key = str(shar_dir).strip().rstrip("/")
+    with _SHAR_STATS_CACHE_LOCK:
+        cached = _SHAR_STATS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     lhotse, _ = _require_lhotse()
     if is_hf_shar_uri(shar_dir):
         fields, index_meta = resolve_hf_shar_fields(shar_dir)
         if index_meta is not None and "kept_cuts" in index_meta:
             kept_cuts = int(index_meta["kept_cuts"])
             if "kept_sec" in index_meta:
-                return kept_cuts, float(index_meta["kept_sec"])
+                res = (kept_cuts, float(index_meta["kept_sec"]))
+                with _SHAR_STATS_CACHE_LOCK:
+                    _SHAR_STATS_CACHE[cache_key] = res
+                return res
             if "kept_hours" in index_meta:
-                return kept_cuts, float(index_meta["kept_hours"]) * 3600.0
+                res = (kept_cuts, float(index_meta["kept_hours"]) * 3600.0)
+                with _SHAR_STATS_CACHE_LOCK:
+                    _SHAR_STATS_CACHE[cache_key] = res
+                return res
         shar_cuts = fields["cuts"]
     else:
         shar_cuts = sorted(glob.glob(os.path.join(shar_dir, "cuts*.jsonl*")))
@@ -71,7 +94,10 @@ def inspect_shar_stats(shar_dir: str) -> Tuple[int, float]:
         for cut in lhotse.CutSet.from_jsonl_lazy(manifest_file):
             count += 1
             total_sec += float(getattr(cut, "duration", 0.0) or 0.0)
-    return count, total_sec
+    res = (count, total_sec)
+    with _SHAR_STATS_CACHE_LOCK:
+        _SHAR_STATS_CACHE[cache_key] = res
+    return res
 
 
 def inspect_cutset_stats(cuts_path: str) -> Tuple[int, float]:
@@ -146,6 +172,17 @@ def _load_cutset_lazy_single(path: str):
     return lhotse.CutSet.from_jsonl_lazy(path)
 
 
+def _effective_hf_prefetch_ahead(num_corpora: int) -> int:
+    """Scale default HF Shar prefetch-ahead down for multi-corpus muxing to avoid 429s and cache thrashing."""
+    if "TURBOCTC_HF_SHAR_PREFETCH" in os.environ:
+        return _get_hf_shar_prefetch_ahead()
+    if num_corpora >= 4:
+        return 0
+    if num_corpora >= 2:
+        return 1
+    return _get_hf_shar_prefetch_ahead()
+
+
 def _open_single_hf_shar_source(
     location: str,
     *,
@@ -155,6 +192,7 @@ def _open_single_hf_shar_source(
     seed: Union[int, str],
     slice_length: Optional[int],
     cuts_only: bool,
+    prefetch_ahead: Optional[int] = None,
 ):
     """Open an `hf://` Lhotse Shar location with background next-shard prefetching when enabled."""
     lhotse, _ = _require_lhotse()
@@ -169,11 +207,12 @@ def _open_single_hf_shar_source(
             seed=seed,
             slice_length=slice_length,
         )
+    eff_ahead = _get_hf_shar_prefetch_ahead() if prefetch_ahead is None else max(0, int(prefetch_ahead))
     if (
         not split_for_dataloading
         and slice_length is None
         and len(resolved_fields["cuts"]) > 1
-        and _get_hf_shar_prefetch_ahead() > 0
+        and eff_ahead > 0
     ):
         return CutSet(
             _PrefetchingHFSharCutSet(
@@ -183,6 +222,7 @@ def _open_single_hf_shar_source(
                 stateful_shuffle=stateful_shuffle,
                 seed=seed,
                 slice_length=slice_length,
+                prefetch_ahead=eff_ahead,
             )
         )
     return CutSet.from_shar(
@@ -255,6 +295,8 @@ def load_lhotse_cuts(
             if not shar_dirs:
                 raise FileNotFoundError(f"Lhotse Shar directory not found: {shar_dir}")
 
+            eff_prefetch = _effective_hf_prefetch_ahead(len(shar_dirs))
+
             def _open_single_shar(location: str):
                 if is_hf_shar_uri(location):
                     return _open_single_hf_shar_source(
@@ -265,6 +307,7 @@ def load_lhotse_cuts(
                         seed=seed,
                         slice_length=slice_length,
                         cuts_only=cuts_only,
+                        prefetch_ahead=eff_prefetch,
                     )
                 if cuts_only:
                     local_cuts = sorted(glob.glob(os.path.join(location, "cuts*.jsonl*")))

@@ -18,6 +18,7 @@ from fastconformer_tdt.data.lhotse.hf_cache import (
 from fastconformer_tdt.data.lhotse.hf_stream import _get_hf_auth_headers
 
 _DEFAULT_HF_SHAR_PREFETCH_AHEAD = 2
+_GLOBAL_PREFETCH_SEM = threading.Semaphore(2)
 
 
 def _get_hf_shar_prefetch_ahead() -> int:
@@ -78,38 +79,48 @@ def _prefetch_hf_shard_to_cache(
     """Download a `(cuts, recording)` shard pair into the rolling cache in the background."""
     if stop_event.is_set():
         return
-    headers = _get_hf_auth_headers()
-    for src in (cut_source, rec_source):
-        if stop_event.is_set():
-            return
-        parsed = _parse_hf_pipe_source(src)
-        if parsed is None:
-            continue
-        url, hf_repo, hf_file, hf_revision = parsed
-        try:
-            fh = _download_or_open_cached_hf_url(
-                url,
-                headers,
-                cache_dir=cache_dir,
-                max_cache_bytes=max_cache_bytes,
-                min_free_bytes=min_free_bytes,
-                timeout=timeout,
-                max_retries=max_retries,
-                hf_repo=hf_repo,
-                hf_file=hf_file,
-                hf_revision=hf_revision,
-                extra_keep_paths=keep_paths_fn(),
-                stop_event=stop_event,
-                skip_if_cache_full=True,
-            )
-            if fh is not None:
-                fh.close()
-        except Exception as exc:
-            if not stop_event.is_set():
-                _log_hf(
-                    f"[HF Shar] Background prefetch skipped for {hf_file or url} ({exc!r}); "
-                    f"foreground stream will retry if needed."
+    acquired = False
+    while not stop_event.is_set():
+        if _GLOBAL_PREFETCH_SEM.acquire(timeout=0.5):
+            acquired = True
+            break
+    if not acquired:
+        return
+    try:
+        headers = _get_hf_auth_headers()
+        for src in (cut_source, rec_source):
+            if stop_event.is_set():
+                return
+            parsed = _parse_hf_pipe_source(src)
+            if parsed is None:
+                continue
+            url, hf_repo, hf_file, hf_revision = parsed
+            try:
+                fh = _download_or_open_cached_hf_url(
+                    url,
+                    headers,
+                    cache_dir=cache_dir,
+                    max_cache_bytes=max_cache_bytes,
+                    min_free_bytes=min_free_bytes,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    hf_repo=hf_repo,
+                    hf_file=hf_file,
+                    hf_revision=hf_revision,
+                    extra_keep_paths=keep_paths_fn(),
+                    stop_event=stop_event,
+                    skip_if_cache_full=True,
                 )
+                if fh is not None:
+                    fh.close()
+            except Exception as exc:
+                if not stop_event.is_set():
+                    _log_hf(
+                        f"[HF Shar] Background prefetch skipped for {hf_file or url} ({exc!r}); "
+                        f"foreground stream will retry if needed."
+                    )
+    finally:
+        _GLOBAL_PREFETCH_SEM.release()
 
 
 class _PrefetchingHFSharCutSet:

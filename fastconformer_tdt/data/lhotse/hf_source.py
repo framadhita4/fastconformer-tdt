@@ -5,6 +5,7 @@ import os
 import posixpath
 import shlex
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -125,8 +126,34 @@ def _merge_hf_index_metas(
     }
 
 
+_HF_SHAR_RESOLVE_CACHE_LOCK = threading.Lock()
+_HF_SHAR_RESOLVE_CACHE: Dict[str, Tuple[Dict[str, List[str]], Optional[Dict[str, Any]]]] = {}
+
+
+def clear_hf_shar_resolve_cache() -> None:
+    """Clear in-process cache of resolved `hf://` Shar shard lists."""
+    with _HF_SHAR_RESOLVE_CACHE_LOCK:
+        _HF_SHAR_RESOLVE_CACHE.clear()
+
+
+def _copy_resolved_hf_shar(
+    entry: Tuple[Dict[str, List[str]], Optional[Dict[str, Any]]],
+) -> Tuple[Dict[str, List[str]], Optional[Dict[str, Any]]]:
+    fields, index_meta = entry
+    return (
+        {k: list(v) for k, v in fields.items()},
+        (dict(index_meta) if index_meta is not None else None),
+    )
+
+
 def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dict[str, Any]]]:
     """Resolve `hf://owner/repo[/subdir]` into `CutSet.from_shar(fields=...)` sources and optional index metadata."""
+    cache_key = str(uri).strip().rstrip("/")
+    with _HF_SHAR_RESOLVE_CACHE_LOCK:
+        cached = _HF_SHAR_RESOLVE_CACHE.get(cache_key)
+    if cached is not None:
+        return _copy_resolved_hf_shar(cached)
+
     _suppress_hf_hub_output()
     try:
         import huggingface_hub as hf_hub
@@ -233,7 +260,10 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
         _build_hf_file_source(repo_id, rel, revision, needs_auth, hf_hub.hf_hub_url)
         for rel in rec_rels
     ]
-    return {"cuts": cut_sources, "recording": rec_sources}, index_meta
+    result = ({"cuts": cut_sources, "recording": rec_sources}, index_meta)
+    with _HF_SHAR_RESOLVE_CACHE_LOCK:
+        _HF_SHAR_RESOLVE_CACHE[cache_key] = _copy_resolved_hf_shar(result)
+    return result
 
 
 def _list_hf_subdir_files(
