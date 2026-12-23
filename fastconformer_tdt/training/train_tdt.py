@@ -642,14 +642,35 @@ def _run_training(
                     is_no_sync=is_no_sync,
                 )
 
+            precision_plugin = getattr(getattr(fabric, "strategy", None), "precision", None)
+            scaler = getattr(precision_plugin, "scaler", None)
             grad_norm_val: Optional[float] = None
+            nonfinite_grad = False
             if train_cfg.grad_clip_norm and train_cfg.grad_clip_norm > 0.0:
-                gn = fabric.clip_gradients(model, optimizer, max_norm=train_cfg.grad_clip_norm)
+                gn = fabric.clip_gradients(
+                    model,
+                    optimizer,
+                    max_norm=train_cfg.grad_clip_norm,
+                    error_if_nonfinite=(scaler is None),
+                )
                 if gn is not None:
                     grad_norm_val = float(gn.item()) if torch.is_tensor(gn) else float(gn)
+                    if not (grad_norm_val == grad_norm_val and abs(grad_norm_val) != float("inf")):
+                        nonfinite_grad = True
+                        if is_main:
+                            cur_scale = (
+                                float(scaler.get_scale())
+                                if (scaler is not None and hasattr(scaler, "get_scale"))
+                                else float("nan")
+                            )
+                            log(
+                                f"[TDT] Non-finite grad norm at step {step + 1} "
+                                f"(grad_scale={cur_scale:.1f}); GradScaler will skip update and back off."
+                            )
 
             optimizer.step()
-            scheduler.step()
+            if not nonfinite_grad:
+                scheduler.step()
             step += 1
             interval_steps += 1
             interval_audio_sec += step_audio_sec
