@@ -1,11 +1,14 @@
 """Tests for multi-resource CLI, logging, SpecAugment toggle, and checkpoint wiring in `train_tdt`."""
 
 import json
+import math
 import sys
 import types
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from fastconformer_tdt.augmentation.spec_augment import SpecAugment
@@ -21,8 +24,39 @@ from fastconformer_tdt.training.logging import (
     log_dev_samples,
     log_metrics,
 )
+from fastconformer_tdt.training.evaluation import build_val_batches
 from fastconformer_tdt.training.runtime import resolve_resume_path
 from fastconformer_tdt.training import train_tdt as train_tdt_mod
+
+
+def _write_test_manifest(tmp_path: Path, name: str, num_samples: int = 4, sr: int = 16000) -> str:
+    manifest_path = tmp_path / f"{name}.jsonl"
+    rows = []
+    for i in range(num_samples):
+        wav_path = tmp_path / f"{name}_{i}.wav"
+        dur_sec = 1.0 + 0.1 * i
+        n = int(dur_sec * sr)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            pcm = bytearray()
+            for t in range(n):
+                val = int(4000 * math.sin(2.0 * math.pi * 220.0 * t / sr))
+                pcm.extend(val.to_bytes(2, byteorder="little", signed=True))
+            wf.writeframes(bytes(pcm))
+        rows.append(
+            json.dumps(
+                {
+                    "audio_path": str(wav_path),
+                    "duration": dur_sec,
+                    "text": f"contoh audio {i}",
+                    "token_ids": [1, 2, 3, 4],
+                }
+            )
+        )
+    manifest_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return str(manifest_path)
 
 
 def test_init_loggers_respects_train_config_fields(tmp_path: Path):
@@ -213,7 +247,18 @@ def test_hydra_data_config_has_corpus_weights():
     assert TrainConfig().corpus_weights is None
 
 
+def test_missing_data_sources_fail_fast():
+    model_cfg = FastConformerTDTConfig(vocab_size=32)
+    train_cfg = TrainConfig.mini_50h()
+    with pytest.raises(ValueError, match="No training data source configured"):
+        train_tdt_mod._build_train_loader(model_cfg, train_cfg, tokenizer=None, rank=0, world_size=1)
+    with pytest.raises(ValueError, match="No validation data source configured"):
+        build_val_batches(model_cfg, train_cfg, tokenizer=None)
+
+
 def test_train_tdt_cpu_smoke_and_resume(tmp_path: Path):
+    train_manifest = _write_test_manifest(tmp_path, "train", num_samples=4)
+    val_manifest = _write_test_manifest(tmp_path, "val", num_samples=2)
     model_cfg = FastConformerTDTConfig(
         num_layers=2,
         hidden_dim=32,
@@ -232,6 +277,9 @@ def test_train_tdt_cpu_smoke_and_resume(tmp_path: Path):
     )
     train_cfg = TrainConfig.overfit(
         output_dir=str(tmp_path / "run"),
+        manifest_path=train_manifest,
+        val_manifest_path=val_manifest,
+        num_workers=0,
         device="cpu",
         use_amp=False,
         amp_dtype="fp32",

@@ -1,7 +1,6 @@
-"""Map-style ASR datasets (JSONL manifest and synthetic smoke test) for Stage 1."""
+"""Map-style ASR dataset (JSONL manifest) for FastConformer-TDT training and validation."""
 
 import json
-import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -106,60 +105,6 @@ class ManifestDataset(Dataset):
                 else None
             )
             wav = add_background_noise(wav, noise=noise, snr_range=self.noise_snr_range)
-
-        item: Dict[str, object] = {
-            "waveform": wav,
-            "tokens": torch.tensor(rec.token_ids, dtype=torch.long),
-        }
-        if rec.text is not None:
-            item["text"] = rec.text
-        return item
-
-
-class SyntheticSmokeDataset(Dataset):
-    """In-memory synthetic ASR dataset for verifying and testing Stage 1 CTC training."""
-
-    def __init__(
-        self,
-        num_samples: int = 32,
-        sample_rate: int = 16000,
-        min_dur_sec: float = 1.5,
-        max_dur_sec: float = 4.0,
-        ctc_vocab_size: int = 16384,
-        noise_prob: float = 0.25,
-    ) -> None:
-        self.sample_rate = sample_rate
-        self.noise_prob = noise_prob
-        self.ctc_vocab_size = ctc_vocab_size
-
-        datasets = ["MLS", "YODAS", "Librispeech", "AMI"]
-        g = torch.Generator().manual_seed(42)
-        self.records: List[UtteranceRecord] = []
-        for i in range(num_samples):
-            dur = float(torch.empty(1).uniform_(min_dur_sec, max_dur_sec, generator=g).item())
-            num_toks = max(3, int(dur * 3))
-            toks = torch.randint(1, ctc_vocab_size, (num_toks,), generator=g).tolist()
-            self.records.append(
-                UtteranceRecord(
-                    audio_path=None,
-                    duration_sec=dur,
-                    dataset_name=datasets[i % len(datasets)],
-                    token_ids=toks,
-                    text=f"sampel uji {i}",
-                )
-            )
-
-    def __len__(self) -> int:
-        return len(self.records)
-
-    def __getitem__(self, idx: int) -> Dict[str, object]:
-        rec = self.records[idx]
-        num_samples = int(rec.duration_sec * self.sample_rate)
-        t = torch.linspace(0.0, rec.duration_sec, num_samples)
-        wav = 0.2 * torch.sin(2.0 * math.pi * 220.0 * t) + 0.05 * torch.randn(num_samples)
-
-        if self.noise_prob > 0.0 and torch.rand(1).item() < self.noise_prob:
-            wav = add_background_noise(wav)
 
         item: Dict[str, object] = {
             "waveform": wav,

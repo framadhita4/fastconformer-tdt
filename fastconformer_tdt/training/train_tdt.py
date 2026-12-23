@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.data.collate import collate_tdt_batch
-from fastconformer_tdt.data.datasets import ManifestDataset, SyntheticSmokeDataset
+from fastconformer_tdt.data.datasets import ManifestDataset
 from fastconformer_tdt.data.lhotse import build_lhotse_dataloader, has_lhotse_source
 from fastconformer_tdt.data.samplers import BalancedDurationBatchSampler
 from fastconformer_tdt.data.streaming import WebDatasetTarStreamDataset
@@ -147,7 +147,11 @@ def _log_startup_summary(
     elif train_cfg.manifest_path:
         log(f"[TDT] Train source (Manifest): {train_cfg.manifest_path}")
     else:
-        log("[TDT] Train source: SyntheticSmokeDataset")
+        raise ValueError(
+            "No training data source configured. Provide one of: "
+            "`lhotse_shar_dir`, `lhotse_cuts_path`, `lhotse_recordings_path`, "
+            "`shard_urls`, or `manifest_path`."
+        )
 
     val_utts = sum(int(b["waveforms"].shape[0]) for b in val_batches)
     log(f"[TDT] Validation set: {len(val_batches)} batch(es), {val_utts} utterance(s)")
@@ -261,14 +265,11 @@ def _build_train_loader(
             sampler,
         )
 
-    # Synthetic smoke fallback (used for Gate 2 CPU/offline tests)
-    ds = SyntheticSmokeDataset(
-        num_samples=max(8, train_cfg.overfit_batch_size * 2),
-        ctc_vocab_size=model_cfg.vocab_size,
-        sample_rate=model_cfg.sample_rate,
-        noise_prob=train_cfg.noise_prob,
+    raise ValueError(
+        "No training data source configured. Provide one of: "
+        "`lhotse_shar_dir`, `lhotse_cuts_path`, `lhotse_recordings_path`, "
+        "`shard_urls`, or `manifest_path`."
     )
-    return DataLoader(ds, batch_size=train_cfg.overfit_batch_size, collate_fn=collate_tdt_batch), None
 
 
 def _run_training(
@@ -280,6 +281,17 @@ def _run_training(
     device = fabric.device
     rank = int(fabric.global_rank)
     world_size = int(fabric.world_size)
+    if not (has_lhotse_source(train_cfg, val=False) or train_cfg.shard_urls or train_cfg.manifest_path):
+        raise ValueError(
+            "No training data source configured. Provide one of: "
+            "`lhotse_shar_dir`, `lhotse_cuts_path`, `lhotse_recordings_path`, "
+            "`shard_urls`, or `manifest_path`."
+        )
+    if not (has_lhotse_source(train_cfg, val=True) or train_cfg.val_manifest_path):
+        raise ValueError(
+            "No validation data source configured. Provide one of: "
+            "`val_lhotse_shar_dir`, `val_lhotse_cuts_path`, or `val_manifest_path`."
+        )
     if is_main:
         os.makedirs(train_cfg.output_dir, exist_ok=True)
     fabric.barrier()

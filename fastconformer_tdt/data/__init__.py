@@ -3,7 +3,7 @@
 import importlib
 
 from fastconformer_tdt.data.collate import collate_ctc_batch
-from fastconformer_tdt.data.datasets import ManifestDataset, SyntheticSmokeDataset
+from fastconformer_tdt.data.datasets import ManifestDataset
 from fastconformer_tdt.data.records import UtteranceRecord, encode_utterance_text
 from fastconformer_tdt.data.samplers import BalancedDurationBatchSampler, BucketedDurationBatchSampler
 from fastconformer_tdt.data.streaming import WebDatasetTarStreamDataset, open_tar_stream, resolve_shard_urls
@@ -35,7 +35,6 @@ __all__ = [
     "BucketedDurationBatchSampler",
     "LhotseCTCDataset",
     "ManifestDataset",
-    "SyntheticSmokeDataset",
     "UtteranceRecord",
     "WebDatasetTarStreamDataset",
     "build_lhotse_dataloader",

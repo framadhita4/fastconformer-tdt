@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.data.collate import collate_tdt_batch
-from fastconformer_tdt.data.datasets import ManifestDataset, SyntheticSmokeDataset
+from fastconformer_tdt.data.datasets import ManifestDataset
 from fastconformer_tdt.data.lhotse import build_lhotse_dataloader, has_lhotse_source
 from fastconformer_tdt.data.samplers import BalancedDurationBatchSampler
 from fastconformer_tdt.preprocessing.features import AcousticFrontend
@@ -86,13 +86,10 @@ def build_val_batches(
         )
         loader = DataLoader(ds, batch_sampler=sampler, collate_fn=collate_tdt_batch, num_workers=0)
     else:
-        ds = SyntheticSmokeDataset(
-            num_samples=min(8, max(1, limit)),
-            ctc_vocab_size=model_cfg.vocab_size,
-            sample_rate=model_cfg.sample_rate,
-            noise_prob=0.0,
+        raise ValueError(
+            "No validation data source configured. Provide one of: "
+            "`val_lhotse_shar_dir`, `val_lhotse_cuts_path`, or `val_manifest_path`."
         )
-        loader = DataLoader(ds, batch_size=min(4, max(1, limit)), collate_fn=collate_tdt_batch)
 
     batches: List[Dict[str, Any]] = []
     seen = 0
