@@ -166,9 +166,10 @@ class TrainConfig:
     max_target_len: Optional[int] = 256
     use_bucketed_sampler: bool = True
     num_workers: int = 2
-    prefetch_batches: int = 8
-    prefetch_factor: int = 4
-    hf_prefetch_ahead: Optional[int] = None
+    pin_memory: bool = True
+    lhotse_num_buckets: int = 10
+    lhotse_buffer_size: int = 20000
+    lhotse_shuffle_shards: bool = True
     corpus_weights: Optional[str] = None
     text_mode: str = "pnc"
     numbers_to_words: bool = False
