@@ -12,6 +12,7 @@ from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.data.collate import collate_tdt_batch
 from fastconformer_tdt.data.datasets import ManifestDataset, SyntheticSmokeDataset
 from fastconformer_tdt.data.lhotse import build_lhotse_dataloader, has_lhotse_source
+from fastconformer_tdt.data.prefetch import BackgroundBatchPrefetcher
 from fastconformer_tdt.data.samplers import BalancedDurationBatchSampler
 from fastconformer_tdt.data.streaming import WebDatasetTarStreamDataset
 from fastconformer_tdt.models.tdt import FastConformerTDT
@@ -117,8 +118,10 @@ def _log_startup_summary(
     log(
         f"[TDT] Batch/TDT: max_batch_dur={train_cfg.max_batch_duration_sec}s | "
         f"dur=[{train_cfg.min_duration_sec}, {train_cfg.max_duration_sec}]s | "
-        f"num_workers={train_cfg.num_workers} | tdt_chunk_size={train_cfg.tdt_chunk_size} | "
-        f"tdt_reduction={train_cfg.tdt_reduction}"
+        f"num_workers={train_cfg.num_workers} | prefetch_batches={train_cfg.prefetch_batches} | "
+        f"prefetch_factor={train_cfg.prefetch_factor} | "
+        f"hf_prefetch_ahead={os.environ.get('TURBOCTC_HF_SHAR_PREFETCH', '2') if train_cfg.hf_prefetch_ahead is None else train_cfg.hf_prefetch_ahead} | "
+        f"tdt_chunk_size={train_cfg.tdt_chunk_size} | tdt_reduction={train_cfg.tdt_reduction}"
     )
     log(
         f"[TDT] Text/Aug: text_mode={train_cfg.text_mode!r} | numbers_to_words={train_cfg.numbers_to_words} | "
@@ -188,6 +191,8 @@ def _build_train_loader(
             shuffle_shards=True,
             num_workers=train_cfg.num_workers,
             pin_memory=torch.cuda.is_available(),
+            prefetch_factor=train_cfg.prefetch_factor,
+            persistent_workers=(train_cfg.num_workers > 0),
             rank=rank,
             world_size=world_size,
             seed=train_cfg.seed,
@@ -215,15 +220,15 @@ def _build_train_loader(
             seed=train_cfg.seed,
             infinite=True,
         )
-        return (
-            DataLoader(
-                ds,
-                batch_size=None,
-                num_workers=train_cfg.num_workers,
-                pin_memory=torch.cuda.is_available(),
-            ),
-            ds,
-        )
+        loader_kwargs: Dict[str, Any] = {
+            "batch_size": None,
+            "num_workers": train_cfg.num_workers,
+            "pin_memory": torch.cuda.is_available(),
+        }
+        if train_cfg.num_workers > 0:
+            loader_kwargs["prefetch_factor"] = max(1, int(train_cfg.prefetch_factor))
+            loader_kwargs["persistent_workers"] = True
+        return DataLoader(ds, **loader_kwargs), ds
 
     if train_cfg.manifest_path:
         ds = ManifestDataset(
@@ -246,15 +251,16 @@ def _build_train_loader(
             rank=rank,
             world_size=world_size,
         )
-        return (
-            DataLoader(
-                ds,
-                batch_sampler=sampler,
-                collate_fn=collate_tdt_batch,
-                num_workers=train_cfg.num_workers,
-            ),
-            sampler,
-        )
+        loader_kwargs_m: Dict[str, Any] = {
+            "batch_sampler": sampler,
+            "collate_fn": collate_tdt_batch,
+            "num_workers": train_cfg.num_workers,
+            "pin_memory": torch.cuda.is_available(),
+        }
+        if train_cfg.num_workers > 0:
+            loader_kwargs_m["prefetch_factor"] = max(1, int(train_cfg.prefetch_factor))
+            loader_kwargs_m["persistent_workers"] = True
+        return DataLoader(ds, **loader_kwargs_m), sampler
 
     # Synthetic smoke fallback (used for Gate 2 CPU/offline tests)
     ds = SyntheticSmokeDataset(
@@ -320,6 +326,9 @@ def _run_training(
         muon_weight_decay=train_cfg.muon_weight_decay,
         muon_decoder=train_cfg.muon_decoder,
     )
+
+    if train_cfg.hf_prefetch_ahead is not None:
+        os.environ["TURBOCTC_HF_SHAR_PREFETCH"] = str(max(0, int(train_cfg.hf_prefetch_ahead)))
 
     model, optimizer = fabric.setup(model, optimizer)
     train_loader, sampler = _build_train_loader(model_cfg, train_cfg, tokenizer, rank, world_size)
@@ -408,10 +417,27 @@ def _run_training(
         if is_main and not spec_aug_active:
             log(f"[TDT] SpecAugment paused until step {train_cfg.spec_augment_warmup_steps}")
 
-    data_iter = iter(train_loader)
     fixed_batch: Optional[Dict[str, Any]] = None
+    data_iter: Optional[Any] = None
+    prefetcher: Optional[BackgroundBatchPrefetcher] = None
     if train_cfg.mode == "overfit":
-        fixed_batch = next(data_iter)
+        fixed_batch = next(iter(train_loader))
+    elif train_cfg.prefetch_batches and train_cfg.prefetch_batches > 0:
+        prefetcher = BackgroundBatchPrefetcher(
+            loader=train_loader,
+            sampler=sampler,
+            max_prefetch=int(train_cfg.prefetch_batches),
+            start_epoch=epoch,
+            on_epoch_start=(
+                (lambda ep: log(f"[TDT] Data iterator exhausted; starting epoch {ep} (background prefetch)"))
+                if is_main
+                else None
+            ),
+        )
+        if is_main:
+            log(f"[TDT] Background batch prefetcher enabled (queue={train_cfg.prefetch_batches})")
+    else:
+        data_iter = iter(train_loader)
 
     grad_accum = max(1, int(train_cfg.grad_accum_steps))
     model.train()
@@ -421,6 +447,7 @@ def _run_training(
     interval_steps = 0
     interval_audio_sec = 0.0
     interval_utts = 0
+    interval_data_wait_sec = 0.0
 
     step = start_step
     try:
@@ -441,7 +468,12 @@ def _run_training(
             for accum_idx in range(grad_accum):
                 if fixed_batch is not None:
                     batch = fixed_batch
+                elif prefetcher is not None:
+                    epoch, batch, wait_sec = prefetcher.next_batch()
+                    interval_data_wait_sec += wait_sec
                 else:
+                    assert data_iter is not None
+                    wait_t0 = time.monotonic()
                     try:
                         batch = next(data_iter)
                     except StopIteration:
@@ -452,6 +484,7 @@ def _run_training(
                             log(f"[TDT] Data iterator exhausted; starting epoch {epoch} at step {step}")
                         data_iter = iter(train_loader)
                         batch = next(data_iter)
+                    interval_data_wait_sec += time.monotonic() - wait_t0
 
                 wavs = batch["waveforms"].to(device, non_blocking=True)
                 wav_lens = batch["waveform_lengths"].to(device, non_blocking=True)
@@ -511,10 +544,13 @@ def _run_training(
                 if device.type == "cuda" and torch.cuda.is_available():
                     peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
                     mem_str = f" vram={peak_vram_gb:.2f}G"
+                wait_per_step_sec = interval_data_wait_sec / float(max(1, interval_steps))
+                wait_pct = 100.0 * min(1.0, interval_data_wait_sec / dt)
                 log(
                     f"[step {step:>6d}/{total_steps}] ep={epoch} tdt_loss={step_loss_val:.4f}"
                     f"{gn_str} {lr_str} {steps_per_sec:.2f} step/s "
-                    f"({utts_per_sec:.1f} utt/s, {audio_sec_per_sec:.1f} audio_s/s){mem_str} "
+                    f"({utts_per_sec:.1f} utt/s, {audio_sec_per_sec:.1f} audio_s/s) "
+                    f"wait={wait_per_step_sec*1000.0:.0f}ms ({wait_pct:.0f}%){mem_str} "
                     f"elapsed={format_duration(elapsed)} eta={format_duration(eta)}"
                 )
                 scalar_train: Dict[str, float] = {
@@ -525,6 +561,8 @@ def _run_training(
                     "train/utts_per_sec": utts_per_sec,
                     "train/audio_sec_per_step": audio_sec_per_step,
                     "train/audio_sec_per_sec": audio_sec_per_sec,
+                    "train/data_wait_sec": wait_per_step_sec,
+                    "train/data_wait_pct": wait_pct,
                 }
                 if "lr_muon" in group_lrs:
                     scalar_train["train/lr_muon"] = group_lrs["lr_muon"]
@@ -545,6 +583,7 @@ def _run_training(
                 interval_steps = 0
                 interval_audio_sec = 0.0
                 interval_utts = 0
+                interval_data_wait_sec = 0.0
 
             if step % train_cfg.eval_every_steps == 0 or step == total_steps:
                 is_best = False
@@ -672,6 +711,8 @@ def _run_training(
                 f"best={best_ckpt_path if os.path.isfile(best_ckpt_path) else 'N/A'}"
             )
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         close_loggers(tb_writer=tb_writer, comet_exp=comet_exp)
 
     return last_ckpt_path
@@ -750,6 +791,24 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max_batch_duration_sec", type=float, default=None)
     p.add_argument("--grad_accum_steps", type=int, default=None)
     p.add_argument("--num_workers", type=int, default=None)
+    p.add_argument(
+        "--prefetch_batches",
+        type=int,
+        default=None,
+        help="Background thread queue size for overlapping data loading with GPU training (0 disables).",
+    )
+    p.add_argument(
+        "--prefetch_factor",
+        type=int,
+        default=None,
+        help="Per-worker DataLoader prefetch_factor when num_workers > 0.",
+    )
+    p.add_argument(
+        "--hf_prefetch_ahead",
+        type=int,
+        default=None,
+        help="Number of HF Shar shards to prefetch ahead into the rolling cache (sets TURBOCTC_HF_SHAR_PREFETCH).",
+    )
     p.add_argument("--min_duration_sec", type=float, default=None)
     p.add_argument("--max_duration_sec", type=float, default=None)
     p.add_argument("--text_mode", choices=["pnc", "lowercase"], default=None)
@@ -815,6 +874,9 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "max_batch_duration_sec": "max_batch_duration_sec",
         "grad_accum_steps": "grad_accum_steps",
         "num_workers": "num_workers",
+        "prefetch_batches": "prefetch_batches",
+        "prefetch_factor": "prefetch_factor",
+        "hf_prefetch_ahead": "hf_prefetch_ahead",
         "min_duration_sec": "min_duration_sec",
         "max_duration_sec": "max_duration_sec",
         "text_mode": "text_mode",

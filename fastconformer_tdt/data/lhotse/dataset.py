@@ -235,6 +235,8 @@ def build_lhotse_dataloader(
     shuffle_shards: bool = True,
     num_workers: int = 0,
     pin_memory: bool = True,
+    prefetch_factor: int = 4,
+    persistent_workers: bool = True,
     rank: int = 0,
     world_size: int = 1,
     seed: int = 0,
@@ -314,11 +316,14 @@ def build_lhotse_dataloader(
         text_mode=text_mode,
         numbers_to_words=numbers_to_words,
     )
-    loader = DataLoader(
-        dataset,
-        sampler=sampler,
-        batch_size=None,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
+    loader_kwargs: Dict[str, Any] = {
+        "sampler": sampler,
+        "batch_size": None,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+    }
+    if num_workers > 0:
+        loader_kwargs["prefetch_factor"] = max(1, int(prefetch_factor))
+        loader_kwargs["persistent_workers"] = bool(persistent_workers)
+    loader = DataLoader(dataset, **loader_kwargs)
     return loader, sampler

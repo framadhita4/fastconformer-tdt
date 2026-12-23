@@ -166,6 +166,9 @@ class TrainConfig:
     max_target_len: Optional[int] = 256
     use_bucketed_sampler: bool = True
     num_workers: int = 2
+    prefetch_batches: int = 8
+    prefetch_factor: int = 4
+    hf_prefetch_ahead: Optional[int] = None
     corpus_weights: Optional[str] = None
     text_mode: str = "pnc"
     numbers_to_words: bool = False
