@@ -13,6 +13,7 @@ from fastconformer_tdt.data.lhotse.hf_cache import (
     _download_or_open_cached_hf_url,
     _get_hf_cache_path,
     _get_hf_shar_cache_settings,
+    _log_hf,
 )
 from fastconformer_tdt.data.lhotse.hf_stream import _get_hf_auth_headers
 
@@ -104,12 +105,10 @@ def _prefetch_hf_shard_to_cache(
             if fh is not None:
                 fh.close()
         except Exception as exc:
-            if not stop_event.is_set() and not _is_hf_shar_quiet():
-                print(
+            if not stop_event.is_set():
+                _log_hf(
                     f"[HF Shar] Background prefetch skipped for {hf_file or url} ({exc!r}); "
-                    f"foreground stream will retry if needed.",
-                    file=sys.stderr,
-                    flush=True,
+                    f"foreground stream will retry if needed."
                 )
 
 
@@ -222,6 +221,10 @@ class _PrefetchingHFSharCutSet:
                 )
 
         try:
+            _log_hf(
+                f"[HF Shar] Streaming {len(order)} shard(s) "
+                f"(epoch={epoch_key}, prefetch_ahead={eff_ahead}, shuffle={self.shuffle_shards})"
+            )
             for pos, shard_idx in enumerate(order):
                 _schedule_ahead(pos)
                 shard_cuts = lhotse.CutSet.from_shar(

@@ -68,6 +68,7 @@ class GatedDeltaNet2(nn.Module):
         conv_kernel_size: int = 4,
         stable_symmetric_erase: bool = False,
         eps: float = 1e-6,
+        chunk_size: int = 16,
     ) -> None:
         super().__init__()
         if hidden_dim != num_heads * head_dim:
@@ -79,6 +80,7 @@ class GatedDeltaNet2(nn.Module):
         self.conv_kernel_size = conv_kernel_size
         self.stable_symmetric_erase = stable_symmetric_erase
         self.eps = eps
+        self.chunk_size = max(1, int(chunk_size))
 
         self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
         self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
@@ -178,46 +180,130 @@ class GatedDeltaNet2(nn.Module):
             g_f = g_f.view(batch_size, seq_len, self.num_heads, self.head_dim)
             neg_a = -torch.exp(self.A_log.float().clamp(max=10.0)).view(1, 1, self.num_heads, 1)
             log_alpha = (neg_a * F.softplus(g_f)).clamp(min=-20.0, max=0.0)
-            alpha_f = torch.exp(log_alpha)
 
             s = s_init.float()
-            outputs = []
-            for t in range(seq_len):
-                q_t = q_f[:, t]       # (B, H, D_k)
-                k_t = k_f[:, t]       # (B, H, D_k)
-                v_t = v_f[:, t]       # (B, H, D_v)
-                b_t = b_f[:, t]       # (B, H, D_k)
-                w_t = w_f[:, t]       # (B, H, D_v)
-                a_t = alpha_f[:, t]   # (B, H, D_k)
+            if seq_len == 1 or self.chunk_size <= 1:
+                alpha_f = torch.exp(log_alpha)
+                outputs = []
+                for t in range(seq_len):
+                    q_t = q_f[:, t]       # (B, H, D_k)
+                    k_t = k_f[:, t]       # (B, H, D_k)
+                    v_t = v_f[:, t]       # (B, H, D_v)
+                    b_t = b_f[:, t]       # (B, H, D_k)
+                    w_t = w_f[:, t]       # (B, H, D_v)
+                    a_t = alpha_f[:, t]   # (B, H, D_k)
 
-                # Channel-wise decay on key dimension
-                s = s * a_t.unsqueeze(-1)
+                    s = s * a_t.unsqueeze(-1)
+                    if self.stable_symmetric_erase:
+                        sqrt_b = torch.sqrt(b_t.clamp(min=0.0))
+                        erased_k = sqrt_b * k_t
+                        write_k_erase = erased_k
+                    else:
+                        erased_k = b_t * k_t
+                        write_k_erase = k_t
 
-                if self.stable_symmetric_erase:
-                    sqrt_b = torch.sqrt(b_t.clamp(min=0.0))
-                    erased_k = sqrt_b * k_t
-                    write_k_erase = erased_k
-                else:
-                    erased_k = b_t * k_t
-                    write_k_erase = k_t
-
-                # Decoupled erase and write:
-                # S = (I - write_k_erase @ erased_k^T) S + k_t @ (w_t * v_t)^T
-                mem = torch.matmul(erased_k.unsqueeze(-2), s).squeeze(-2)  # (B, H, D_v)
-                s = (
-                    s
-                    - torch.matmul(write_k_erase.unsqueeze(-1), mem.unsqueeze(-2))
-                    + torch.matmul(k_t.unsqueeze(-1), (w_t * v_t).unsqueeze(-2))
-                )
-                y_t = torch.matmul(q_t.unsqueeze(-2), s).squeeze(-2)  # (B, H, D_v)
-                outputs.append(y_t)
-
-            y = torch.stack(outputs, dim=1)  # (B, L, H, D_v)
-            new_s = s
+                    mem = torch.matmul(erased_k.unsqueeze(-2), s).squeeze(-2)  # (B, H, D_v)
+                    s = (
+                        s
+                        - torch.matmul(write_k_erase.unsqueeze(-1), mem.unsqueeze(-2))
+                        + torch.matmul(k_t.unsqueeze(-1), (w_t * v_t).unsqueeze(-2))
+                    )
+                    y_t = torch.matmul(q_t.unsqueeze(-2), s).squeeze(-2)  # (B, H, D_v)
+                    outputs.append(y_t)
+                y = torch.stack(outputs, dim=1)  # (B, L, H, D_v)
+                new_s = s
+            else:
+                y, new_s = self._chunked_wy_scan(q_f, k_f, v_f, b_f, w_f, log_alpha, s)
 
         y = self.o_norm(y.to(dtype=x.dtype)).view(batch_size, seq_len, self.hidden_dim)
         y = self.o_proj(y * o_gate)
         return y, (new_cq, new_ck, new_cv, new_s)
+
+    def _chunked_wy_scan(
+        self,
+        q_f: torch.Tensor,
+        k_f: torch.Tensor,
+        v_f: torch.Tensor,
+        b_f: torch.Tensor,
+        w_f: torch.Tensor,
+        log_alpha: torch.Tensor,
+        s_init: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact chunked parallel WY representation of the GDN-2 recurrence (strictly fp32).
+
+        Replaces the `O(L)` Python token loop with `ceil(L / C)` batched GEMMs and
+        unit-lower-triangular solves, compatible with CPU, Turing T4 (sm_75), and newer GPUs.
+        """
+        batch_size, seq_len, num_heads, head_dim = q_f.shape
+        c = min(self.chunk_size, seq_len)
+        pad_len = (c - (seq_len % c)) % c
+        device = q_f.device
+
+        # Layout: (B, H, L, D)
+        q_h = q_f.transpose(1, 2)
+        k_h = k_f.transpose(1, 2)
+        vt_h = (w_f * v_f).transpose(1, 2)
+        if self.stable_symmetric_erase:
+            e_h = (torch.sqrt(b_f.clamp(min=0.0)) * k_f).transpose(1, 2)
+            u_h = e_h
+        else:
+            e_h = (b_f * k_f).transpose(1, 2)
+            u_h = k_h
+        la_h = log_alpha.transpose(1, 2)
+
+        if pad_len > 0:
+            # Zero vectors with log_alpha=0 (decay=1) leave S unchanged across padded positions
+            q_h = F.pad(q_h, (0, 0, 0, pad_len))
+            k_h = F.pad(k_h, (0, 0, 0, pad_len))
+            vt_h = F.pad(vt_h, (0, 0, 0, pad_len))
+            e_h = F.pad(e_h, (0, 0, 0, pad_len))
+            u_h = F.pad(u_h, (0, 0, 0, pad_len))
+            la_h = F.pad(la_h, (0, 0, 0, pad_len))
+
+        num_chunks = (seq_len + pad_len) // c
+        incl_mask = torch.tril(torch.ones((c, c), device=device, dtype=torch.float32)).view(1, 1, c, c, 1)
+        strict_mask = torch.tril(torch.ones((c, c), device=device, dtype=torch.float32), diagonal=-1).view(1, 1, c, c, 1)
+        eye_c = torch.eye(c, device=device, dtype=torch.float32).view(1, 1, c, c)
+
+        s = s_init
+        y_chunks: List[torch.Tensor] = []
+        for idx in range(num_chunks):
+            st = idx * c
+            en = st + c
+            q_c = q_h[:, :, st:en, :]       # (B, H, C, D_k)
+            k_c = k_h[:, :, st:en, :]
+            vt_c = vt_h[:, :, st:en, :]     # (B, H, C, D_v)
+            e_c = e_h[:, :, st:en, :]
+            u_c = u_h[:, :, st:en, :]
+            la_c = la_h[:, :, st:en, :]     # (B, H, C, D_k)
+
+            gamma = torch.cumsum(la_c, dim=2)  # (B, H, C, D_k), <= 0
+            d_c = torch.exp(gamma.clamp(min=-80.0, max=0.0))
+            end_decay = torch.exp((gamma[:, :, -1:, :] - gamma).clamp(min=-80.0, max=0.0))
+
+            diff = gamma.unsqueeze(3) - gamma.unsqueeze(2)  # (B, H, C, C, D_k): i - j
+            g_incl = torch.exp(diff.clamp(min=-80.0, max=0.0)) * incl_mask
+            g_strict = g_incl * strict_mask
+
+            a_wk = torch.einsum("bhid,bhijd,bhjd->bhij", e_c, g_strict, k_c)
+            a_we = torch.einsum("bhid,bhijd,bhjd->bhij", e_c, g_strict, u_c)
+            a_qk = torch.einsum("bhid,bhijd,bhjd->bhij", q_c, g_incl, k_c)
+            a_qe = torch.einsum("bhid,bhijd,bhjd->bhij", q_c, g_incl, u_c)
+
+            rhs = torch.matmul(e_c * d_c, s) + torch.matmul(a_wk, vt_c)
+            mem = torch.linalg.solve_triangular(eye_c + a_we, rhs, upper=False, unitriangular=True)
+
+            y_c = torch.matmul(q_c * d_c, s) + torch.matmul(a_qk, vt_c) - torch.matmul(a_qe, mem)
+            y_chunks.append(y_c)
+
+            s = (
+                s * d_c[:, :, -1:, :].transpose(-1, -2)
+                + torch.matmul((k_c * end_decay).transpose(-1, -2), vt_c)
+                - torch.matmul((u_c * end_decay).transpose(-1, -2), mem)
+            )
+
+        y_h = torch.cat(y_chunks, dim=2)[:, :, :seq_len, :]  # (B, H, L, D_v)
+        return y_h.transpose(1, 2).contiguous(), s
 
     def forward(
         self,

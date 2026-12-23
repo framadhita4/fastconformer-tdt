@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
+from fastconformer_tdt.data.lhotse.hf_cache import _download_or_open_cached_hf_url
 from fastconformer_tdt.data.lhotse.hf_source import download_hf_shar_cuts_only
 import train_tokenizer
 
@@ -220,3 +221,78 @@ def test_end_to_end_sentencepiece_training(tmp_path: Path):
         ]
     )
     assert Path(model_path).exists()
+
+
+def test_hf_shar_download_logs_to_stderr_only(tmp_path: Path, capsys):
+    import io
+
+    payload = b"hello-shar-bytes"
+
+    class FakeResp(io.BytesIO):
+        def __init__(self, data: bytes):
+            super().__init__(data)
+            self.status = 200
+            self.headers = {"Content-Length": str(len(data))}
+
+        def close(self):
+            super().close()
+
+    def fake_opener(url, headers, offset, timeout):
+        return FakeResp(payload[offset:])
+
+    cache_dir = str(tmp_path / "cache")
+    fh = _download_or_open_cached_hf_url(
+        "https://huggingface.co/datasets/org/demo/resolve/main/recording.000000.tar",
+        headers={},
+        cache_dir=cache_dir,
+        max_cache_bytes=1024 * 1024,
+        min_free_bytes=0,
+        timeout=5.0,
+        max_retries=1,
+        opener_fn=fake_opener,
+        hf_repo="org/demo",
+        hf_file="recording.000000.tar",
+    )
+    assert fh is not None and fh.read() == payload
+    fh.close()
+
+    # Second open should log a cache hit
+    fh2 = _download_or_open_cached_hf_url(
+        "https://huggingface.co/datasets/org/demo/resolve/main/recording.000000.tar",
+        headers={},
+        cache_dir=cache_dir,
+        max_cache_bytes=1024 * 1024,
+        min_free_bytes=0,
+        timeout=5.0,
+        max_retries=1,
+        opener_fn=fake_opener,
+        hf_repo="org/demo",
+        hf_file="recording.000000.tar",
+    )
+    assert fh2 is not None
+    fh2.close()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Downloading org/demo/recording.000000.tar" in captured.err
+    assert "Downloaded org/demo/recording.000000.tar" in captured.err
+    assert "Cache hit: org/demo/recording.000000.tar" in captured.err
+
+    # Env opt-out silences download logs
+    with patch.dict("os.environ", {"TURBOCTC_HF_SHAR_DL_LOG": "0"}):
+        fh3 = _download_or_open_cached_hf_url(
+            "https://huggingface.co/datasets/org/demo/resolve/main/recording.000000.tar",
+            headers={},
+            cache_dir=cache_dir,
+            max_cache_bytes=1024 * 1024,
+            min_free_bytes=0,
+            timeout=5.0,
+            max_retries=1,
+            opener_fn=fake_opener,
+            hf_repo="org/demo",
+            hf_file="recording.000000.tar",
+        )
+        assert fh3 is not None
+        fh3.close()
+    assert capsys.readouterr().err == ""
+

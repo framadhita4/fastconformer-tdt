@@ -212,6 +212,19 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
             f"No paired Lhotse Shar `cuts.*.jsonl*` and `recording.*.tar` files found at: {uri}"
         )
 
+    scope_label = f"{repo_id}/{subdir}" if subdir else repo_id
+    hours_str = ""
+    if index_meta is not None:
+        if "kept_hours" in index_meta:
+            hours_str = f" (~{float(index_meta['kept_hours']):.2f}h)"
+        elif "kept_sec" in index_meta:
+            hours_str = f" (~{float(index_meta['kept_sec']) / 3600.0:.2f}h)"
+    print(
+        f"[HF Shar] Resolved {scope_label} -> {len(cut_rels)} paired shard(s){hours_str}",
+        file=sys.stderr,
+        flush=True,
+    )
+
     cut_sources = [
         _build_hf_file_source(repo_id, rel, revision, needs_auth, hf_hub.hf_hub_url)
         for rel in cut_rels

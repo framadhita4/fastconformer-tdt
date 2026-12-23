@@ -32,6 +32,28 @@ _DEFAULT_HF_SHAR_CACHE_MAX_GB = 9.0
 _DEFAULT_HF_SHAR_MIN_FREE_GB = 2.0
 
 
+def _is_hf_shar_dl_log_enabled() -> bool:
+    """Return True when HF Shar download/cache progress logs should be printed to stderr."""
+    return os.environ.get("TURBOCTC_HF_SHAR_DL_LOG", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _log_hf(msg: str) -> None:
+    """Print HF Shar status line to stderr so `pipe:` stdout streams stay binary-clean."""
+    if _is_hf_shar_dl_log_enabled():
+        print(msg, file=sys.stderr, flush=True)
+
+
+def _format_mb(num_bytes: Optional[int]) -> str:
+    if num_bytes is None:
+        return "?"
+    return f"{num_bytes / (1024.0 * 1024.0):.1f} MB"
+
+
 def _sanitize_cache_basename(url: str) -> str:
     path_part = urllib.parse.urlparse(url).path
     base = posixpath.basename(path_part) or "shard.bin"
@@ -115,6 +137,7 @@ def _evict_hf_cache(
         try:
             os.unlink(fpath)
             total_cached = max(0, total_cached - fsize)
+            _log_hf(f"[HF Shar] Evicted cached shard {os.path.basename(fpath)} ({_format_mb(fsize)})")
         except OSError:
             pass
 
@@ -231,6 +254,9 @@ def _try_hf_hub_download_to_cache(
 
         shutil.rmtree(staging_dir, ignore_errors=True)
         os.makedirs(staging_dir, exist_ok=True)
+        label = f"{hf_repo}/{hf_file}"
+        _log_hf(f"[HF Shar] Downloading {label} ({_format_mb(expected_size)}) via HF Hub...")
+        t_start = time.monotonic()
         downloaded = hf_hub.hf_hub_download(
             repo_id=hf_repo,
             filename=hf_file,
@@ -246,15 +272,19 @@ def _try_hf_hub_download_to_cache(
             os.utime(cached_path, None)
         except OSError:
             pass
+        elapsed = max(1e-3, time.monotonic() - t_start)
+        size_bytes = os.path.getsize(cached_path)
+        speed_mbs = (size_bytes / (1024.0 * 1024.0)) / elapsed
+        _log_hf(
+            f"[HF Shar] Downloaded {label} "
+            f"({_format_mb(size_bytes)} in {elapsed:.1f}s, {speed_mbs:.1f} MB/s) [hf_hub]"
+        )
         return True
     except Exception as exc:
-        if not _is_hf_shar_quiet():
-            print(
-                f"[HF Shar] Fast HF Hub download failed for {hf_repo}/{hf_file} ({exc!r}); "
-                f"falling back to Range-resumed HTTP stream...",
-                file=sys.stderr,
-                flush=True,
-            )
+        _log_hf(
+            f"[HF Shar] Fast HF Hub download failed for {hf_repo}/{hf_file} ({exc!r}); "
+            f"falling back to Range-resumed HTTP stream..."
+        )
         return False
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -285,12 +315,15 @@ def _download_or_open_cached_hf_url(
     part_path = f"{cached_path}.part"
     lock_path = f"{cached_path}.lock"
     keep_paths = {part_path, cached_path} | (extra_keep_paths or set())
+    label = f"{hf_repo}/{hf_file}" if (hf_repo and hf_file) else _sanitize_cache_basename(url)
 
     # Fast lock-free check when another rank/worker already completed this shard.
     if os.path.exists(cached_path):
         try:
             os.utime(cached_path, None)
-            return open(cached_path, "rb")
+            fh = open(cached_path, "rb")
+            _log_hf(f"[HF Shar] Cache hit: {label} ({_format_mb(os.path.getsize(cached_path))})")
+            return fh
         except OSError:
             pass
 
@@ -305,7 +338,9 @@ def _download_or_open_cached_hf_url(
         if os.path.exists(cached_path):
             try:
                 os.utime(cached_path, None)
-                return open(cached_path, "rb")
+                fh = open(cached_path, "rb")
+                _log_hf(f"[HF Shar] Cache hit: {label} ({_format_mb(os.path.getsize(cached_path))})")
+                return fh
             except OSError:
                 pass
 
@@ -351,16 +386,34 @@ def _download_or_open_cached_hf_url(
                 keep_paths=keep_paths,
             )
             if skip_if_cache_full and (remaining_cached + needed > max_cache_bytes):
+                _log_hf(
+                    f"[HF Shar] Skipping cache for {label} "
+                    f"(cache budget full: {_format_mb(remaining_cached)} + {_format_mb(needed)})"
+                )
                 return None
             try:
                 free_bytes = shutil.disk_usage(cache_dir).free
             except OSError:
                 free_bytes = min_free_bytes + needed
             if free_bytes < min_free_bytes + needed:
+                _log_hf(
+                    f"[HF Shar] Skipping cache for {label} "
+                    f"(low disk free: {_format_mb(free_bytes)} < {_format_mb(min_free_bytes + needed)})"
+                )
                 return None
 
             # If stream offset was reset (e.g. 416 recovery), rewrite part_path from byte 0.
             mode = "ab" if (existing_bytes > 0 and stream.offset == existing_bytes) else "wb"
+            resume_note = (
+                f", resume={_format_mb(existing_bytes)}"
+                if (existing_bytes > 0 and mode == "ab")
+                else ""
+            )
+            _log_hf(
+                f"[HF Shar] Downloading {label} ({_format_mb(total_size)}{resume_note}) via HTTP..."
+            )
+            t_start = time.monotonic()
+            downloaded_bytes = 0
             aborted = False
             with open(part_path, mode) as out_f:
                 while True:
@@ -371,9 +424,11 @@ def _download_or_open_cached_hf_url(
                     if not chunk:
                         break
                     out_f.write(chunk)
+                    downloaded_bytes += len(chunk)
                 out_f.flush()
                 os.fsync(out_f.fileno())
             if aborted or (stop_event is not None and stop_event.is_set()):
+                _log_hf(f"[HF Shar] Download aborted for {label}")
                 return None
         finally:
             stream.close()
@@ -383,6 +438,13 @@ def _download_or_open_cached_hf_url(
             os.utime(cached_path, None)
         except OSError:
             pass
+        elapsed = max(1e-3, time.monotonic() - t_start)
+        final_bytes = os.path.getsize(cached_path)
+        speed_mbs = (downloaded_bytes / (1024.0 * 1024.0)) / elapsed
+        _log_hf(
+            f"[HF Shar] Downloaded {label} "
+            f"({_format_mb(final_bytes)} in {elapsed:.1f}s, {speed_mbs:.1f} MB/s) [http]"
+        )
         return open(cached_path, "rb")
     finally:
         if fcntl is not None:
@@ -427,6 +489,10 @@ def _stream_hf_url_to_stdout(
             )
         except OSError:
             cached_fh = None
+
+    if cached_fh is None:
+        label = f"{hf_repo}/{hf_file}" if (hf_repo and hf_file) else _sanitize_cache_basename(url)
+        _log_hf(f"[HF Shar] Streaming {label} directly over HTTP (no cache)...")
 
     raw_source: Any = (
         cached_fh

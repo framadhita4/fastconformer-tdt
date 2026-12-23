@@ -56,7 +56,12 @@ def polar_express(grad: torch.Tensor, steps: int = 5) -> torch.Tensor:
     if steps < 1:
         raise ValueError(f"steps must be >= 1, got {steps}")
 
-    compute_dtype = torch.bfloat16 if grad.is_cuda else torch.float32
+    # Turing (e.g. T4 sm_75) lacks native bf16 Tensor Cores; use fp32 there and bf16 on sm_80+.
+    if grad.is_cuda:
+        major, _ = torch.cuda.get_device_capability(grad.device)
+        compute_dtype = torch.bfloat16 if major >= 8 else torch.float32
+    else:
+        compute_dtype = torch.float32
     x = grad.to(dtype=compute_dtype)
     transposed = grad.size(-2) > grad.size(-1)
     if transposed:
