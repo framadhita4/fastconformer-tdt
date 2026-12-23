@@ -11,7 +11,12 @@ import torch
 from fastconformer_tdt.augmentation.spec_augment import SpecAugment
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.hydra_config import DataConfig
-from fastconformer_tdt.training.logging import close_loggers, init_loggers, log_metrics
+from fastconformer_tdt.training.logging import (
+    close_loggers,
+    init_loggers,
+    log_dev_samples,
+    log_metrics,
+)
 from fastconformer_tdt.training import train_tdt as train_tdt_mod
 
 
@@ -37,6 +42,9 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
         def add_scalar(self, k, v, step):
             events["scalars"].append((k, v, step))
 
+        def add_text(self, k, v, global_step=0):
+            events["tb_text"] = (k, v, global_step)
+
         def flush(self):
             events["flushed"] += 1
 
@@ -44,9 +52,13 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
             events["closed"] = True
 
     class FakeExperiment:
+        url = "https://www.comet.com/test-ws/test-proj/exp-key-123"
+
         def __init__(self, **kwargs):
             events["comet_kwargs"] = kwargs
             events["metrics"] = []
+            events["tags"] = []
+            events["texts"] = []
             events["ended"] = False
 
         def get_key(self):
@@ -55,8 +67,14 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
         def log_parameters(self, params):
             events["params_count"] = len(params)
 
+        def add_tags(self, tags):
+            events["tags"].extend(tags)
+
         def log_metrics(self, metrics, step):
             events["metrics"].append((metrics, step))
+
+        def log_text(self, text, step=None, metadata=None):
+            events["texts"].append((text, step, metadata))
 
         def end(self):
             events["ended"] = True
@@ -64,7 +82,10 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
     fake_tb = types.SimpleNamespace(SummaryWriter=FakeWriter)
     fake_comet = types.SimpleNamespace(Experiment=FakeExperiment)
 
-    with patch.dict(sys.modules, {"torch.utils.tensorboard": fake_tb, "comet_ml": fake_comet}):
+    with (
+        patch.dict("os.environ", {"COMET_API_KEY": "fake-key"}),
+        patch.dict(sys.modules, {"torch.utils.tensorboard": fake_tb, "comet_ml": fake_comet}),
+    ):
         tb_writer, comet_exp = init_loggers(train_cfg, model_cfg, is_main=True, stage_tag="TDT")
 
     assert tb_writer is not None and comet_exp is not None
@@ -73,6 +94,7 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
     assert events["comet_kwargs"]["workspace"] == "test-ws"
     assert train_cfg.comet_experiment_key == "exp-key-123"
     assert events["params_count"] > 0
+    assert "TDT" in events["tags"]
 
     jsonl_path = str(tmp_path / "metrics.jsonl")
     log_metrics({"train/tdt_loss": 1.25}, step=10, jsonl_path=jsonl_path, tb_writer=tb_writer, comet_exp=comet_exp)
@@ -81,9 +103,34 @@ def test_init_loggers_respects_train_config_fields(tmp_path: Path):
     assert events["scalars"] == [("train/tdt_loss", 1.25, 10)]
     assert events["metrics"] == [({"train/tdt_loss": 1.25}, 10)]
 
+    log_dev_samples(
+        [{"ref": "Halo 2026!", "hyp": "Halo 2026."}],
+        step=10,
+        tb_writer=tb_writer,
+        comet_exp=comet_exp,
+    )
+    assert events["tb_text"][0] == "val/dev_samples"
+    assert "REF: Halo 2026!" in events["texts"][0][0]
+    assert events["texts"][0][1] == 10
+
     close_loggers(tb_writer=tb_writer, comet_exp=comet_exp)
     assert events["closed"] is True
     assert events["ended"] is True
+
+
+def test_init_loggers_skips_comet_without_credentials(tmp_path: Path):
+    train_cfg = TrainConfig.full(output_dir=str(tmp_path), tensorboard_enabled=False, comet_enabled=True)
+    assert TrainConfig.mini_50h().comet_enabled is True
+    assert TrainConfig.full().comet_enabled is True
+    assert TrainConfig.overfit().comet_enabled is False
+
+    with (
+        patch.dict("os.environ", {"COMET_API_KEY": ""}, clear=False),
+        patch("fastconformer_tdt.training.logging.os.path.isfile", return_value=False),
+    ):
+        tb_writer, comet_exp = init_loggers(train_cfg, FastConformerTDTConfig(), is_main=True)
+    assert tb_writer is None
+    assert comet_exp is None
 
 
 def test_spec_augment_set_enabled():

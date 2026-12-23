@@ -19,7 +19,7 @@ from fastconformer_tdt.preprocessing.audio import load_audio_bank
 from fastconformer_tdt.preprocessing.text import IndonesianBPETokenizer
 from fastconformer_tdt.training.checkpoint import load_checkpoint, save_checkpoint
 from fastconformer_tdt.training.evaluation import build_val_batches, evaluate_validation
-from fastconformer_tdt.training.logging import close_loggers, init_loggers, log_metrics
+from fastconformer_tdt.training.logging import close_loggers, init_loggers, log_dev_samples, log_metrics
 from fastconformer_tdt.training.optim import build_optimizer_and_scheduler
 from fastconformer_tdt.training.runtime import (
     build_frontend,
@@ -271,6 +271,8 @@ def _run_training(
             log(f"[TDT] Resumed from {resume_path} at step {start_step} (best_val_wer={best_metric:.4f})")
 
     tb_writer, comet_exp = init_loggers(train_cfg, model_cfg, is_main=is_main, stage_tag="TDT")
+    if comet_exp is not None and hasattr(comet_exp, "log_parameter"):
+        comet_exp.log_parameter("model/total_params", total_params)
     jsonl_path = os.path.join(train_cfg.output_dir, "metrics.jsonl")
     last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
     best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
@@ -411,6 +413,10 @@ def _run_training(
                     }
                     for k, v in val_metrics["duration_hist"].items():
                         scalar_log[f"val/dur_frac_{k}"] = v
+                    if val_metrics["pnc_wer"] < best_metric:
+                        best_metric = float(val_metrics["pnc_wer"])
+                        is_best = True
+                    scalar_log["val/best_pnc_wer"] = best_metric
                     log_metrics(
                         scalar_log,
                         step=step,
@@ -418,9 +424,12 @@ def _run_training(
                         tb_writer=tb_writer,
                         comet_exp=comet_exp,
                     )
-                    if val_metrics["pnc_wer"] < best_metric:
-                        best_metric = float(val_metrics["pnc_wer"])
-                        is_best = True
+                    log_dev_samples(
+                        val_metrics.get("samples", []),
+                        step=step,
+                        tb_writer=tb_writer,
+                        comet_exp=comet_exp,
+                    )
 
                 if world_size > 1:
                     is_best_tensor = torch.tensor(int(is_best), device=device, dtype=torch.int32)

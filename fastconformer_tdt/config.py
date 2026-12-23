@@ -275,6 +275,7 @@ class TrainConfig:
             log_every_steps=100,
             eval_every_steps=250,
             save_every_steps=500,
+            comet_enabled=True,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)
@@ -301,6 +302,7 @@ class TrainConfig:
             eval_every_steps=500,
             save_every_steps=1000,
             resume_from="auto",
+            comet_enabled=True,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)

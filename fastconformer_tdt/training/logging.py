@@ -2,9 +2,17 @@
 
 import json
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from fastconformer_tdt.training.runtime import log
+
+
+def _has_comet_credentials() -> bool:
+    """Return True if Comet ML API key is available via env or ~/.comet.config."""
+    if os.environ.get("COMET_API_KEY", "").strip():
+        return True
+    comet_cfg = os.path.expanduser("~/.comet.config")
+    return os.path.isfile(comet_cfg)
 
 
 def init_loggers(
@@ -36,6 +44,12 @@ def init_loggers(
     if use_comet is None:
         use_comet = getattr(train_cfg, "use_comet", False)
     if use_comet:
+        if not _has_comet_credentials():
+            log(
+                f"[{stage_tag}] COMET_API_KEY not set and ~/.comet.config not found; "
+                "skipping Comet ML logging."
+            )
+            return tb_writer, comet_exp
         try:
             import comet_ml
 
@@ -61,18 +75,32 @@ def init_loggers(
                 comet_exp = comet_ml.Experiment(**exp_kwargs)
                 if hasattr(comet_exp, "get_key"):
                     train_cfg.comet_experiment_key = comet_exp.get_key()
-                    log(
-                        f"[{stage_tag}] Comet ML experiment started: "
-                        f"project={project_name}, key={train_cfg.comet_experiment_key}"
-                    )
+                exp_url = comet_exp.url if hasattr(comet_exp, "url") else None
+                log(
+                    f"[{stage_tag}] Comet ML experiment started: "
+                    f"project={project_name}, key={train_cfg.comet_experiment_key}"
+                    + (f", url={exp_url}" if exp_url else "")
+                )
 
             params = {
                 **{f"model/{k}": v for k, v in vars(model_cfg).items()},
                 **{f"train/{k}": v for k, v in vars(train_cfg).items()},
             }
             comet_exp.log_parameters(params)
+
+            if hasattr(comet_exp, "add_tags"):
+                tags = [
+                    stage_tag,
+                    str(getattr(train_cfg, "mode", "")),
+                    str(getattr(train_cfg, "optimizer_type", "")),
+                    str(getattr(train_cfg, "amp_dtype", "")),
+                    str(getattr(train_cfg, "text_mode", "")),
+                ]
+                clean_tags = [t for t in tags if t]
+                if clean_tags:
+                    comet_exp.add_tags(clean_tags)
         except ImportError:
-            log(f"[{stage_tag}] comet_ml not installed; skipping Comet ML logging.")
+            log(f"[{stage_tag}] comet_ml not installed; run `pip install comet-ml` to enable Comet ML logging.")
         except Exception as exc:
             log(f"[{stage_tag}] Failed to initialize Comet ML ({exc}); skipping Comet ML logging.")
 
@@ -99,6 +127,26 @@ def log_metrics(
         tb_writer.flush()
     if comet_exp is not None:
         comet_exp.log_metrics(metrics_dict, step=step)
+
+
+def log_dev_samples(
+    samples: Sequence[Dict[str, str]],
+    step: int,
+    tb_writer: Optional[Any] = None,
+    comet_exp: Optional[Any] = None,
+) -> None:
+    """Log validation REF/HYP sample transcripts to TensorBoard and Comet ML."""
+    if not samples:
+        return
+    lines = []
+    for idx, sample in enumerate(samples, start=1):
+        lines.append(f"[DEV #{idx}] REF: {sample.get('ref', '')}")
+        lines.append(f"[DEV #{idx}] HYP: {sample.get('hyp', '')}")
+    payload = "\n".join(lines)
+    if tb_writer is not None and hasattr(tb_writer, "add_text"):
+        tb_writer.add_text("val/dev_samples", payload, global_step=step)
+    if comet_exp is not None and hasattr(comet_exp, "log_text"):
+        comet_exp.log_text(payload, step=step, metadata={"tag": "val/dev_samples"})
 
 
 def close_loggers(
