@@ -1,0 +1,5 @@
+defaults:
+  - model: default
+  - train: full
+  - data: lhotse_shar
+  - _self_

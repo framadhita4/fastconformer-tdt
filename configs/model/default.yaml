@@ -1,0 +1,43 @@
+defaults:
+  - default_schema
+  - _self_
+
+# Non-causal FastConformer-TDT (~48.42M)
+sample_rate: 16000
+n_mels: 80
+n_fft: 512
+win_length: 400
+hop_length: 160
+delta_win_length: 3
+logmel_floor_db: 8.0
+frame_stack: 2
+input_dim: 320
+
+num_layers: 24
+hidden_dim: 256
+num_heads: 6
+head_dim: 64
+ff_mult: 4
+conv_kernel_size: 9
+conv_expansion_factor: 2
+attention_block_size: 128
+max_position_embeddings: 127
+subsampling_layers: [0, 1]
+
+pred_dim: 256
+pred_num_layers: 4
+pred_num_heads: 4
+pred_head_dim: 64
+pred_ff_mult: 2
+gdn_g_rank: 64
+gdn_conv_kernel_size: 4
+stable_symmetric_erase: false
+pred_attn_window_size: 64
+
+vocab_size: 1280
+blank_id: 0
+joint_dim: 256
+joint_dropout: 0.0
+durations: [0, 1, 2, 3, 4]
+fastemit_lambda: 0.0
+max_symbols_per_step: 10

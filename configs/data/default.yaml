@@ -1,0 +1,3 @@
+defaults:
+  - default_schema
+  - _self_

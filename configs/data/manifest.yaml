@@ -1,0 +1,7 @@
+defaults:
+  - default_schema
+  - _self_
+
+source: manifest
+text_mode: pnc
+numbers_to_words: false

@@ -1,0 +1,212 @@
+"""Tests for multi-resource CLI, logging, SpecAugment toggle, and checkpoint wiring in `train_tdt`."""
+
+import json
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+from fastconformer_tdt.augmentation.spec_augment import SpecAugment
+from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
+from fastconformer_tdt.hydra_config import DataConfig
+from fastconformer_tdt.training.logging import close_loggers, init_loggers, log_metrics
+from fastconformer_tdt.training import train_tdt as train_tdt_mod
+
+
+def test_init_loggers_respects_train_config_fields(tmp_path: Path):
+    model_cfg = FastConformerTDTConfig()
+    train_cfg = TrainConfig(
+        output_dir=str(tmp_path),
+        tensorboard_enabled=True,
+        comet_enabled=True,
+        comet_project_name="test-proj",
+        comet_workspace="test-ws",
+    )
+
+    events = {}
+
+    class FakeWriter:
+        def __init__(self, log_dir):
+            events["tb_dir"] = log_dir
+            events["scalars"] = []
+            events["flushed"] = 0
+            events["closed"] = False
+
+        def add_scalar(self, k, v, step):
+            events["scalars"].append((k, v, step))
+
+        def flush(self):
+            events["flushed"] += 1
+
+        def close(self):
+            events["closed"] = True
+
+    class FakeExperiment:
+        def __init__(self, **kwargs):
+            events["comet_kwargs"] = kwargs
+            events["metrics"] = []
+            events["ended"] = False
+
+        def get_key(self):
+            return "exp-key-123"
+
+        def log_parameters(self, params):
+            events["params_count"] = len(params)
+
+        def log_metrics(self, metrics, step):
+            events["metrics"].append((metrics, step))
+
+        def end(self):
+            events["ended"] = True
+
+    fake_tb = types.SimpleNamespace(SummaryWriter=FakeWriter)
+    fake_comet = types.SimpleNamespace(Experiment=FakeExperiment)
+
+    with patch.dict(sys.modules, {"torch.utils.tensorboard": fake_tb, "comet_ml": fake_comet}):
+        tb_writer, comet_exp = init_loggers(train_cfg, model_cfg, is_main=True, stage_tag="TDT")
+
+    assert tb_writer is not None and comet_exp is not None
+    assert events["tb_dir"] == str(tmp_path / "tb")
+    assert events["comet_kwargs"]["project_name"] == "test-proj"
+    assert events["comet_kwargs"]["workspace"] == "test-ws"
+    assert train_cfg.comet_experiment_key == "exp-key-123"
+    assert events["params_count"] > 0
+
+    jsonl_path = str(tmp_path / "metrics.jsonl")
+    log_metrics({"train/tdt_loss": 1.25}, step=10, jsonl_path=jsonl_path, tb_writer=tb_writer, comet_exp=comet_exp)
+    saved = json.loads((tmp_path / "metrics.jsonl").read_text(encoding="utf-8").strip())
+    assert saved == {"step": 10, "train/tdt_loss": 1.25}
+    assert events["scalars"] == [("train/tdt_loss", 1.25, 10)]
+    assert events["metrics"] == [({"train/tdt_loss": 1.25}, 10)]
+
+    close_loggers(tb_writer=tb_writer, comet_exp=comet_exp)
+    assert events["closed"] is True
+    assert events["ended"] is True
+
+
+def test_spec_augment_set_enabled():
+    torch.manual_seed(0)
+    aug = SpecAugment(freq_mask_max=10, freq_mask_skip_prob=0.0, time_mask_max=5)
+    aug.train()
+    static = torch.ones(2, 20, 16)
+    delta = torch.ones(2, 20, 16)
+
+    aug.set_enabled(False)
+    s_out, d_out = aug(static, delta)
+    assert torch.equal(s_out, static)
+    assert torch.equal(d_out, delta)
+
+    aug.set_enabled(True)
+    s_out2, d_out2 = aug(static, delta)
+    assert s_out2.sum().item() < static.sum().item()
+    assert torch.equal(s_out2, d_out2)
+
+
+def test_multi_resource_cli_and_dataloader_wiring():
+    args = train_tdt_mod._parse_args(
+        [
+            "--preset",
+            "full",
+            "--lhotse_shar_dir",
+            "hf://org/ds-a/train",
+            "hf://org/ds-b/train[0:10]",
+            "--lhotse_shar_dir",
+            "/local/shar1,/local/shar2",
+            "--val_lhotse_shar_dir",
+            "hf://org/ds-a/val",
+            "/local/val",
+            "--corpus_weights",
+            "1.0,2.0,1.0,0.5",
+            "--balance_alpha",
+            "0.7",
+            "--comet",
+            "--comet_project",
+            "tdt-id",
+            "--no-tensorboard",
+            "--resume_from",
+            "auto",
+        ]
+    )
+    cfg = TrainConfig.full()
+    train_tdt_mod._apply_cli_overrides(cfg, args)
+
+    assert cfg.lhotse_shar_dir == "hf://org/ds-a/train,hf://org/ds-b/train[0:10],/local/shar1,/local/shar2"
+    assert cfg.val_lhotse_shar_dir == "hf://org/ds-a/val,/local/val"
+    assert cfg.corpus_weights == "1.0,2.0,1.0,0.5"
+    assert cfg.balance_alpha == 0.7
+    assert cfg.comet_enabled is True
+    assert cfg.comet_project_name == "tdt-id"
+    assert cfg.tensorboard_enabled is False
+    assert cfg.resume_from == "auto"
+
+    captured = {}
+
+    def fake_build_loader(**kwargs):
+        captured.update(kwargs)
+        return "loader", "sampler"
+
+    with patch.object(train_tdt_mod, "build_lhotse_dataloader", side_effect=fake_build_loader):
+        res = train_tdt_mod._build_train_loader(FastConformerTDTConfig(), cfg, tokenizer=None, rank=0, world_size=1)
+    assert res == ("loader", "sampler")
+    assert captured["shar_dir"] == cfg.lhotse_shar_dir
+    assert captured["corpus_weights"] == "1.0,2.0,1.0,0.5"
+    assert captured["balance_alpha"] == 0.7
+
+
+def test_hydra_data_config_has_corpus_weights():
+    d = DataConfig(corpus_weights="1.0,2.0")
+    assert d.corpus_weights == "1.0,2.0"
+    assert TrainConfig().corpus_weights is None
+
+
+def test_train_tdt_cpu_smoke_and_resume(tmp_path: Path):
+    model_cfg = FastConformerTDTConfig(
+        num_layers=2,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=16,
+        conv_kernel_size=5,
+        pred_dim=32,
+        pred_num_layers=4,
+        pred_num_heads=2,
+        pred_head_dim=16,
+        gdn_g_rank=8,
+        joint_dim=32,
+        vocab_size=32,
+        attention_block_size=16,
+        pred_attn_window_size=8,
+    )
+    train_cfg = TrainConfig.overfit(
+        output_dir=str(tmp_path / "run"),
+        device="cpu",
+        use_amp=False,
+        amp_dtype="fp32",
+        total_steps=2,
+        overfit_batch_size=2,
+        log_every_steps=1,
+        eval_every_steps=1,
+        save_every_steps=1,
+        val_max_samples=2,
+        tensorboard_enabled=False,
+        comet_enabled=False,
+        resume_from="auto",
+        warmup_steps=1,
+        anneal_steps=1,
+        tdt_chunk_size=1,
+    )
+    last_ckpt = train_tdt_mod.train_tdt(model_cfg, train_cfg)
+    assert Path(last_ckpt).exists()
+    assert (tmp_path / "run" / "best.pt").exists()
+    lines = (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    parsed = [json.loads(line) for line in lines]
+    assert any("train/tdt_loss" in r for r in parsed)
+    assert any("val/pnc_wer" in r for r in parsed)
+
+    # Resume from step 2 to step 3 cleanly
+    train_cfg.total_steps = 3
+    train_tdt_mod.train_tdt(model_cfg, train_cfg)
+    lines_after = (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    steps = [json.loads(line)["step"] for line in lines_after]
+    assert 3 in steps

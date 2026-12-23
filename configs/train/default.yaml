@@ -1,0 +1,11 @@
+defaults:
+  - default_schema
+  - _self_
+
+amp_dtype: fp16
+strategy: auto
+text_mode: pnc
+numbers_to_words: false
+optimizer_type: muonp
+muon_decoder: true
+tdt_chunk_size: 4
