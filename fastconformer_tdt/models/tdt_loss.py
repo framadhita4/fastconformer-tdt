@@ -552,8 +552,8 @@ if _HAS_TRITON:
         has_emit = u < tgt_len
         y_u = -1
         if has_emit:
-            y_raw = tl.load(tgt_ptr + b_i64 * stride_yb + u_i64 * stride_yu)
-            y_u = tl.maximum(0, tl.minimum(V - 1, y_raw))
+            y_raw = tl.load(tgt_ptr + b_i64 * stride_yb + u_i64 * stride_yu).to(tl.int64)
+            y_u = tl.maximum(0, tl.minimum(V - 1, y_raw)).to(tl.int32)
 
         tok_row = tok_ptr + b_i64 * stride_tb + t_i64 * stride_tt + u_i64 * stride_tu
         for v_start in range(0, V, BLOCK_V):
