@@ -1,13 +1,14 @@
-"""Atomic checkpoint serialization utilities (Lightning Fabric + fallback)."""
+"""Atomic checkpoint serialization, periodic step rotation, and resume discovery."""
 
 import os
+import re
 import weakref
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import lightning.fabric as lf
 import torch
 
-from fastconformer_tdt.config import TrainConfig, FastConformerTDTConfig
+from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.training.runtime import log, unwrap_module
 
 _SAFE_CHECKPOINT_GLOBALS = (
@@ -15,7 +16,63 @@ _SAFE_CHECKPOINT_GLOBALS = (
     TrainConfig,
 )
 
+_STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
 _UNCHECKPOINTABLE_SAMPLERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def list_step_checkpoints(output_dir: str) -> List[Tuple[int, str]]:
+    """Return `(step, path)` pairs for `step_*.pt` checkpoints in `output_dir`, sorted ascending by step."""
+    if not output_dir or not os.path.isdir(output_dir):
+        return []
+    found: List[Tuple[int, str]] = []
+    for name in os.listdir(output_dir):
+        match = _STEP_CKPT_RE.match(name)
+        if not match:
+            continue
+        full_path = os.path.join(output_dir, name)
+        if os.path.isfile(full_path):
+            found.append((int(match.group(1)), full_path))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def find_latest_checkpoint(output_dir: str) -> Optional[str]:
+    """Return `<output_dir>/last.pt` if present, else the highest-step `step_*.pt` checkpoint."""
+    if not output_dir or not os.path.isdir(output_dir):
+        return None
+    last_ckpt_path = os.path.join(output_dir, "last.pt")
+    if os.path.isfile(last_ckpt_path):
+        return last_ckpt_path
+    step_ckpts = list_step_checkpoints(output_dir)
+    if step_ckpts:
+        return step_ckpts[-1][1]
+    return None
+
+
+def prune_old_checkpoints(
+    output_dir: str,
+    max_checkpoints: int,
+    is_main: bool = True,
+) -> List[str]:
+    """Delete oldest `step_*.pt` checkpoints so at most `max_checkpoints` remain.
+
+    Never deletes `last.pt` or `best.pt`. Returns removed file paths.
+    """
+    if not is_main or max_checkpoints <= 0:
+        return []
+    step_ckpts = list_step_checkpoints(output_dir)
+    excess = len(step_ckpts) - int(max_checkpoints)
+    if excess <= 0:
+        return []
+    removed: List[str] = []
+    for _, path in step_ckpts[:excess]:
+        try:
+            os.remove(path)
+            removed.append(path)
+            log(f"[Checkpoint] Pruned old checkpoint: {path}")
+        except OSError as exc:
+            log(f"[Checkpoint WARNING] Failed to remove old checkpoint {path}: {exc}")
+    return removed
 
 
 def extract_sampler_state_dict(
@@ -66,7 +123,7 @@ def save_checkpoint(
     sampler: Optional[Any] = None,
     fabric: Optional[lf.Fabric] = None,
 ) -> None:
-    """Save a Stage 1 training/resume checkpoint atomically via Fabric (or fallback)."""
+    """Save a training/resume checkpoint atomically via Fabric (or fallback)."""
     if fabric is not None:
         state: Dict[str, Any] = {
             "model_state_dict": model,

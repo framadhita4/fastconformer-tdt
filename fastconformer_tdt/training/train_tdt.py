@@ -17,7 +17,11 @@ from fastconformer_tdt.data.streaming import WebDatasetTarStreamDataset
 from fastconformer_tdt.models.tdt import FastConformerTDT
 from fastconformer_tdt.preprocessing.audio import load_audio_bank
 from fastconformer_tdt.preprocessing.text import IndonesianBPETokenizer
-from fastconformer_tdt.training.checkpoint import load_checkpoint, save_checkpoint
+from fastconformer_tdt.training.checkpoint import (
+    load_checkpoint,
+    prune_old_checkpoints,
+    save_checkpoint,
+)
 from fastconformer_tdt.training.evaluation import build_val_batches, evaluate_validation
 from fastconformer_tdt.training.logging import close_loggers, init_loggers, log_dev_samples, log_metrics
 from fastconformer_tdt.training.optim import build_optimizer_and_scheduler
@@ -46,6 +50,111 @@ def _join_multi_specs(raw_specs: Optional[Sequence[Any]]) -> Optional[str]:
                 if part:
                     out.append(part)
     return ",".join(out) if out else None
+
+
+def _summarize_optimizer_groups(optimizer: Any) -> str:
+    """Format compact parameter-group breakdown (MuonP vs AdamW) for startup logging."""
+    parts: List[str] = []
+    for idx, pg in enumerate(optimizer.param_groups):
+        n_params = sum(p.numel() for p in pg["params"])
+        kind = "muon" if pg.get("use_muon", False) else ("adamw_wd" if pg.get("weight_decay", 0.0) > 0 else "adamw_nowd")
+        name = pg.get("name") or f"{kind}#{idx}"
+        parts.append(f"{name}={n_params/1e6:.2f}M (lr={pg['lr']:.2e})")
+    return ", ".join(parts)
+
+
+def _extract_group_lrs(optimizer: Any) -> Dict[str, float]:
+    """Return representative learning rates per optimizer family for logging."""
+    lrs: Dict[str, float] = {}
+    for pg in optimizer.param_groups:
+        lr = float(pg["lr"])
+        if "lr" not in lrs:
+            lrs["lr"] = lr
+        if pg.get("use_muon", False):
+            lrs.setdefault("lr_muon", lr)
+        else:
+            lrs.setdefault("lr_adamw", lr)
+    return lrs
+
+
+def _log_startup_summary(
+    model: FastConformerTDT,
+    optimizer: Any,
+    model_cfg: FastConformerTDTConfig,
+    train_cfg: TrainConfig,
+    tokenizer: Optional[IndonesianBPETokenizer],
+    precision_label: str,
+    world_size: int,
+    total_steps: int,
+    val_batches: Sequence[Dict[str, Any]],
+) -> int:
+    """Print detailed model, data, optimizer, schedule, and checkpoint configuration summary."""
+    enc_params = sum(p.numel() for p in model.encoder.parameters())
+    emb_params = sum(p.numel() for p in model.decoder.token_embedding.parameters())
+    dec_params = sum(p.numel() for p in model.decoder.parameters()) - emb_params
+    joint_params = sum(p.numel() for p in model.joint.parameters())
+    total_params = sum(p.numel() for p in model.parameters())
+
+    log(
+        f"[TDT] Model initialized: {total_params:,} params ({total_params/1e6:.2f}M) | "
+        f"enc={enc_params/1e6:.2f}M, emb={emb_params/1e6:.2f}M, "
+        f"pred={dec_params/1e6:.2f}M, joint={joint_params/1e6:.2f}M"
+    )
+    log(
+        f"[TDT] Runtime: mode={train_cfg.mode} | precision={precision_label} | "
+        f"strategy={train_cfg.strategy} | world_size={world_size} | seed={train_cfg.seed}"
+    )
+    log(
+        f"[TDT] Optimizer: {train_cfg.optimizer_type} (muon_decoder={train_cfg.muon_decoder}) | "
+        f"groups=[{_summarize_optimizer_groups(optimizer)}]"
+    )
+    log(
+        f"[TDT] Schedule: total_steps={total_steps} | warmup={train_cfg.warmup_steps} ({train_cfg.warmup_strategy}) | "
+        f"anneal={max(1, total_steps - train_cfg.warmup_steps)} ({train_cfg.anneal_strategy}) | "
+        f"lr={train_cfg.initial_lr:.2e}->{train_cfg.max_lr:.2e}->{train_cfg.final_lr:.2e} | "
+        f"grad_clip={train_cfg.grad_clip_norm} | grad_accum={train_cfg.grad_accum_steps}"
+    )
+    log(
+        f"[TDT] Batch/TDT: max_batch_dur={train_cfg.max_batch_duration_sec}s | "
+        f"dur=[{train_cfg.min_duration_sec}, {train_cfg.max_duration_sec}]s | "
+        f"num_workers={train_cfg.num_workers} | tdt_chunk_size={train_cfg.tdt_chunk_size} | "
+        f"tdt_reduction={train_cfg.tdt_reduction}"
+    )
+    log(
+        f"[TDT] Text/Aug: text_mode={train_cfg.text_mode!r} | numbers_to_words={train_cfg.numbers_to_words} | "
+        f"spec_aug={train_cfg.spec_augment_enabled} (warmup={train_cfg.spec_augment_warmup_steps}) | "
+        f"noise_prob={train_cfg.noise_prob}"
+    )
+    if tokenizer is not None:
+        log(
+            f"[TDT] Tokenizer: {tokenizer.model_path} "
+            f"(vocab_size={tokenizer.vocab_size}, blank_id={tokenizer.blank_id})"
+        )
+    else:
+        log(f"[TDT] Tokenizer: None (vocab_size={model_cfg.vocab_size}, synthetic/precomputed mode)")
+
+    if train_cfg.lhotse_shar_dir:
+        log(
+            f"[TDT] Train source (Lhotse Shar): {train_cfg.lhotse_shar_dir} | "
+            f"balance_alpha={train_cfg.balance_alpha} | corpus_weights={train_cfg.corpus_weights}"
+        )
+    elif train_cfg.shard_urls:
+        log(f"[TDT] Train source (WebDataset tar stream): {train_cfg.shard_urls}")
+    elif train_cfg.lhotse_cuts_path:
+        log(f"[TDT] Train source (Lhotse CutSet): {train_cfg.lhotse_cuts_path}")
+    elif train_cfg.manifest_path:
+        log(f"[TDT] Train source (Manifest): {train_cfg.manifest_path}")
+    else:
+        log("[TDT] Train source: SyntheticSmokeDataset")
+
+    val_utts = sum(int(b["waveforms"].shape[0]) for b in val_batches)
+    log(f"[TDT] Validation set: {len(val_batches)} batch(es), {val_utts} utterance(s)")
+    log(
+        f"[TDT] Cadence: output_dir={train_cfg.output_dir} | log_every={train_cfg.log_every_steps} | "
+        f"eval_every={train_cfg.eval_every_steps} | save_every={train_cfg.save_every_steps} | "
+        f"max_checkpoints={train_cfg.max_checkpoints} | resume_from={train_cfg.resume_from}"
+    )
+    return total_params
 
 
 def _build_train_loader(
@@ -182,28 +291,6 @@ def _run_training(
         include_spec_augment=(train_cfg.mode != "overfit" and train_cfg.spec_augment_enabled),
     )
 
-    total_params = sum(p.numel() for p in model.parameters())
-    if is_main:
-        precision_label = getattr(
-            getattr(fabric.strategy, "precision", None),
-            "precision",
-            train_cfg.amp_dtype,
-        )
-        log(
-            f"[TDT] Model initialized: {total_params:,} params ({total_params/1e6:.2f}M) | "
-            f"opt={train_cfg.optimizer_type} (muon_decoder={train_cfg.muon_decoder}) | "
-            f"mode={train_cfg.mode} | precision={precision_label} | world_size={world_size}"
-        )
-        if train_cfg.lhotse_shar_dir:
-            log(
-                f"[TDT] Lhotse Shar source(s): {train_cfg.lhotse_shar_dir} | "
-                f"balance_alpha={train_cfg.balance_alpha} | corpus_weights={train_cfg.corpus_weights}"
-            )
-        elif train_cfg.shard_urls:
-            log(f"[TDT] WebDataset tar stream source(s): {train_cfg.shard_urls}")
-        elif train_cfg.lhotse_cuts_path:
-            log(f"[TDT] Lhotse CutSet source(s): {train_cfg.lhotse_cuts_path}")
-
     total_steps = train_cfg.total_steps
     if total_steps is None:
         total_steps = (
@@ -238,7 +325,25 @@ def _run_training(
     train_loader, sampler = _build_train_loader(model_cfg, train_cfg, tokenizer, rank, world_size)
     val_batches = build_val_batches(model_cfg, train_cfg, tokenizer=tokenizer) if is_main else []
 
+    total_params = sum(p.numel() for p in model.parameters())
+    if is_main:
+        precision_label = str(
+            getattr(getattr(fabric.strategy, "precision", None), "precision", train_cfg.amp_dtype)
+        )
+        total_params = _log_startup_summary(
+            model=unwrap_module(model),
+            optimizer=optimizer,
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            tokenizer=tokenizer,
+            precision_label=precision_label,
+            world_size=world_size,
+            total_steps=total_steps,
+            val_batches=val_batches,
+        )
+
     start_step = 0
+    epoch = 0
     best_metric = float("inf")
     resume_path = resolve_resume_path(train_cfg.output_dir, train_cfg.resume_from)
     if resume_path and os.path.isfile(resume_path):
@@ -252,33 +357,56 @@ def _run_training(
             state["precision_state_dict"] = precision_plugin
         ckpt = load_checkpoint(fabric, resume_path, state=state, strict=True)
         start_step = int(ckpt.get("global_step", ckpt.get("step", 0)))
+        epoch = int(ckpt.get("epoch", 0))
         best_metric = float(ckpt.get("best_val_wer", best_metric))
+
         prev_train_cfg = ckpt.get("train_config")
+        comet_restored = False
         if (
             not train_cfg.comet_experiment_key
             and prev_train_cfg is not None
             and getattr(prev_train_cfg, "comet_experiment_key", None)
         ):
             train_cfg.comet_experiment_key = prev_train_cfg.comet_experiment_key
+            comet_restored = True
+
+        sampler_restored = False
         sampler_state = ckpt.get("sampler_state_dict")
         if sampler_state is not None and sampler is not None and hasattr(sampler, "load_state_dict"):
             try:
                 sampler.load_state_dict(sampler_state)
+                sampler_restored = True
             except Exception as exc:
                 if is_main:
-                    log(f"[TDT WARNING] Could not restore sampler state ({exc}); continuing from step {start_step}.")
+                    log(f"[Checkpoint WARNING] Could not restore sampler state ({exc}); continuing from step {start_step}.")
         if is_main:
-            log(f"[TDT] Resumed from {resume_path} at step {start_step} (best_val_wer={best_metric:.4f})")
+            remaining = max(0, total_steps - start_step)
+            log(
+                f"[Checkpoint] Resumed from {resume_path} | step={start_step}/{total_steps} "
+                f"(remaining={remaining}) | epoch={epoch} | best_val_wer={best_metric:.4f} | "
+                f"sampler_restored={sampler_restored} | comet_restored={comet_restored}"
+            )
+    elif is_main and train_cfg.resume_from:
+        log(f"[Checkpoint] No existing checkpoint found for resume_from={train_cfg.resume_from!r}; starting fresh.")
+
+    last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
+    best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
+    if start_step >= total_steps:
+        if is_main:
+            log(f"[TDT] Checkpoint already at step {start_step} >= total_steps {total_steps}; nothing to do.")
+        return last_ckpt_path
 
     tb_writer, comet_exp = init_loggers(train_cfg, model_cfg, is_main=is_main, stage_tag="TDT")
     if comet_exp is not None and hasattr(comet_exp, "log_parameter"):
         comet_exp.log_parameter("model/total_params", total_params)
     jsonl_path = os.path.join(train_cfg.output_dir, "metrics.jsonl")
-    last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
-    best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
 
-    if spec_aug is not None and train_cfg.spec_augment_warmup_steps > 0 and start_step == 0:
-        spec_aug.set_enabled(False)
+    spec_aug_active = True
+    if spec_aug is not None and train_cfg.spec_augment_warmup_steps > 0:
+        spec_aug_active = start_step >= train_cfg.spec_augment_warmup_steps
+        spec_aug.set_enabled(spec_aug_active)
+        if is_main and not spec_aug_active:
+            log(f"[TDT] SpecAugment paused until step {train_cfg.spec_augment_warmup_steps}")
 
     data_iter = iter(train_loader)
     fixed_batch: Optional[Dict[str, Any]] = None
@@ -292,16 +420,23 @@ def _run_training(
     interval_t0 = t0
     interval_steps = 0
     interval_audio_sec = 0.0
+    interval_utts = 0
 
     step = start_step
     try:
         while step < total_steps:
             if spec_aug is not None and train_cfg.spec_augment_warmup_steps > 0:
-                spec_aug.set_enabled(step >= train_cfg.spec_augment_warmup_steps)
+                should_enable = step >= train_cfg.spec_augment_warmup_steps
+                if should_enable != spec_aug_active:
+                    spec_aug_active = should_enable
+                    spec_aug.set_enabled(spec_aug_active)
+                    if is_main:
+                        log(f"[TDT] SpecAugment {'enabled' if spec_aug_active else 'disabled'} at step {step}")
 
             optimizer.zero_grad(set_to_none=True)
             step_loss_val = 0.0
             step_audio_sec = 0.0
+            step_utts = 0
 
             for accum_idx in range(grad_accum):
                 if fixed_batch is not None:
@@ -310,6 +445,11 @@ def _run_training(
                     try:
                         batch = next(data_iter)
                     except StopIteration:
+                        epoch += 1
+                        if sampler is not None and hasattr(sampler, "set_epoch"):
+                            sampler.set_epoch(epoch)
+                        if is_main:
+                            log(f"[TDT] Data iterator exhausted; starting epoch {epoch} at step {step}")
                         data_iter = iter(train_loader)
                         batch = next(data_iter)
 
@@ -318,6 +458,7 @@ def _run_training(
                 targets = batch["targets"].to(device, non_blocking=True)
                 tgt_lens = batch["target_lengths"].to(device, non_blocking=True)
                 step_audio_sec += float(wav_lens.sum().item()) / float(model_cfg.sample_rate)
+                step_utts += int(wavs.shape[0])
 
                 is_no_sync = accum_idx < grad_accum - 1
                 with fabric.no_backward_sync(model, enabled=is_no_sync):
@@ -345,6 +486,7 @@ def _run_training(
             step += 1
             interval_steps += 1
             interval_audio_sec += step_audio_sec
+            interval_utts += step_utts
 
             if is_main and (step % train_cfg.log_every_steps == 0 or step == 1 or step == total_steps):
                 now = time.monotonic()
@@ -352,24 +494,46 @@ def _run_training(
                 dt = max(1e-6, now - interval_t0)
                 steps_per_sec = interval_steps / dt
                 audio_sec_per_step = interval_audio_sec / float(max(1, interval_steps))
+                audio_sec_per_sec = interval_audio_sec / dt
+                utts_per_sec = interval_utts / dt
                 steps_done = max(1, step - start_step)
                 eta = (total_steps - step) * (elapsed / steps_done)
-                lr_now = float(optimizer.param_groups[0]["lr"])
+                group_lrs = _extract_group_lrs(optimizer)
+                lr_parts = []
+                if "lr_muon" in group_lrs:
+                    lr_parts.append(f"lr_m={group_lrs['lr_muon']:.2e}")
+                if "lr_adamw" in group_lrs:
+                    lr_parts.append(f"lr_a={group_lrs['lr_adamw']:.2e}")
+                lr_str = " ".join(lr_parts) if lr_parts else f"lr={group_lrs['lr']:.2e}"
                 gn_str = f" gnorm={grad_norm_val:.2f}" if grad_norm_val is not None else ""
+                mem_str = ""
+                peak_vram_gb: Optional[float] = None
+                if device.type == "cuda" and torch.cuda.is_available():
+                    peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
+                    mem_str = f" vram={peak_vram_gb:.2f}G"
                 log(
-                    f"[step {step:>6d}/{total_steps}] tdt_loss={step_loss_val:.4f}"
-                    f"{gn_str} lr={lr_now:.2e} {steps_per_sec:.2f} step/s "
-                    f"audio={audio_sec_per_step:.1f}s/step "
+                    f"[step {step:>6d}/{total_steps}] ep={epoch} tdt_loss={step_loss_val:.4f}"
+                    f"{gn_str} {lr_str} {steps_per_sec:.2f} step/s "
+                    f"({utts_per_sec:.1f} utt/s, {audio_sec_per_sec:.1f} audio_s/s){mem_str} "
                     f"elapsed={format_duration(elapsed)} eta={format_duration(eta)}"
                 )
                 scalar_train: Dict[str, float] = {
                     "train/tdt_loss": step_loss_val,
-                    "train/lr": lr_now,
+                    "train/epoch": float(epoch),
+                    "train/lr": group_lrs["lr"],
                     "train/steps_per_sec": steps_per_sec,
+                    "train/utts_per_sec": utts_per_sec,
                     "train/audio_sec_per_step": audio_sec_per_step,
+                    "train/audio_sec_per_sec": audio_sec_per_sec,
                 }
+                if "lr_muon" in group_lrs:
+                    scalar_train["train/lr_muon"] = group_lrs["lr_muon"]
+                if "lr_adamw" in group_lrs:
+                    scalar_train["train/lr_adamw"] = group_lrs["lr_adamw"]
                 if grad_norm_val is not None:
                     scalar_train["train/grad_norm"] = grad_norm_val
+                if peak_vram_gb is not None:
+                    scalar_train["train/peak_vram_gb"] = peak_vram_gb
                 log_metrics(
                     scalar_train,
                     step=step,
@@ -380,10 +544,12 @@ def _run_training(
                 interval_t0 = now
                 interval_steps = 0
                 interval_audio_sec = 0.0
+                interval_utts = 0
 
             if step % train_cfg.eval_every_steps == 0 or step == total_steps:
                 is_best = False
                 if is_main and val_batches:
+                    eval_t0 = time.monotonic()
                     val_metrics = evaluate_validation(
                         model=model,
                         frontend=frontend,
@@ -395,28 +561,32 @@ def _run_training(
                         num_samples_to_print=train_cfg.num_dev_samples_to_print,
                         is_main=True,
                     )
+                    eval_sec = time.monotonic() - eval_t0
                     dur_str = " ".join(f"d{k}:{v:.2f}" for k, v in val_metrics["duration_hist"].items())
+                    if val_metrics["pnc_wer"] < best_metric:
+                        best_metric = float(val_metrics["pnc_wer"])
+                        is_best = True
+                    best_tag = " [NEW BEST]" if is_best else ""
                     log(
                         f"  [VAL step {step}] loss={val_metrics['tdt_loss']:.4f} "
                         f"pnc_wer={val_metrics['pnc_wer']:.4f} norm_wer={val_metrics['norm_wer']:.4f} "
                         f"pnc_cer={val_metrics['pnc_cer']:.4f} norm_cer={val_metrics['norm_cer']:.4f} "
-                        f"blank={val_metrics['blank_ratio']:.3f} mean_d={val_metrics['mean_duration']:.2f} [{dur_str}]"
+                        f"blank={val_metrics['blank_ratio']:.3f} mean_d={val_metrics['mean_duration']:.2f} "
+                        f"[{dur_str}] ({eval_sec:.1f}s){best_tag}"
                     )
                     scalar_log = {
                         "val/tdt_loss": val_metrics["tdt_loss"],
                         "val/pnc_wer": val_metrics["pnc_wer"],
+                        "val/best_pnc_wer": best_metric,
                         "val/norm_wer": val_metrics["norm_wer"],
                         "val/pnc_cer": val_metrics["pnc_cer"],
                         "val/norm_cer": val_metrics["norm_cer"],
                         "val/blank_ratio": val_metrics["blank_ratio"],
                         "val/mean_duration": val_metrics["mean_duration"],
+                        "val/eval_sec": eval_sec,
                     }
                     for k, v in val_metrics["duration_hist"].items():
                         scalar_log[f"val/dur_frac_{k}"] = v
-                    if val_metrics["pnc_wer"] < best_metric:
-                        best_metric = float(val_metrics["pnc_wer"])
-                        is_best = True
-                    scalar_log["val/best_pnc_wer"] = best_metric
                     log_metrics(
                         scalar_log,
                         step=step,
@@ -447,11 +617,37 @@ def _run_training(
                         train_cfg=train_cfg,
                         global_step=step,
                         best_val_wer=best_metric,
+                        epoch=epoch,
                         sampler=sampler,
                         fabric=fabric,
                     )
+                    if is_main:
+                        log(f"[Checkpoint] Saved best checkpoint: {best_ckpt_path} (val/pnc_wer={best_metric:.4f})")
 
             if step % train_cfg.save_every_steps == 0 or step == total_steps:
+                if train_cfg.max_checkpoints > 0:
+                    step_ckpt_path = os.path.join(train_cfg.output_dir, f"step_{step:06d}.pt")
+                    save_checkpoint(
+                        step_ckpt_path,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        model_cfg=model_cfg,
+                        train_cfg=train_cfg,
+                        global_step=step,
+                        best_val_wer=best_metric,
+                        epoch=epoch,
+                        sampler=sampler,
+                        fabric=fabric,
+                    )
+                    if is_main:
+                        log(f"[Checkpoint] Saved step checkpoint: {step_ckpt_path}")
+                    prune_old_checkpoints(
+                        train_cfg.output_dir,
+                        max_checkpoints=train_cfg.max_checkpoints,
+                        is_main=is_main,
+                    )
+
                 save_checkpoint(
                     last_ckpt_path,
                     model=model,
@@ -461,9 +657,20 @@ def _run_training(
                     train_cfg=train_cfg,
                     global_step=step,
                     best_val_wer=best_metric,
+                    epoch=epoch,
                     sampler=sampler,
                     fabric=fabric,
                 )
+                if is_main:
+                    log(f"[Checkpoint] Saved last checkpoint: {last_ckpt_path}")
+
+        if is_main:
+            total_elapsed = time.monotonic() - t0
+            log(
+                f"[TDT] Training complete at step {step}/{total_steps} in {format_duration(total_elapsed)} | "
+                f"best_val_wer={best_metric:.4f} | last={last_ckpt_path} | "
+                f"best={best_ckpt_path if os.path.isfile(best_ckpt_path) else 'N/A'}"
+            )
     finally:
         close_loggers(tb_writer=tb_writer, comet_exp=comet_exp)
 
@@ -551,7 +758,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Model / optimizer / runtime
     p.add_argument("--tokenizer", type=str, default=None)
     p.add_argument("--output_dir", type=str, default="checkpoints/tdt")
-    p.add_argument("--resume_from", type=str, default=None, help="Checkpoint path or 'auto' to resume `<output_dir>/last.pt`.")
+    p.add_argument(
+        "--resume_from",
+        type=str,
+        default=None,
+        help="Checkpoint path, directory, or 'auto'/'latest' to resume `last.pt` (falling back to latest `step_*.pt`).",
+    )
     p.add_argument("--optimizer", choices=["muonp", "adamw"], default="muonp")
     p.add_argument("--no_muon_decoder", action="store_true")
     p.add_argument("--tdt_chunk_size", type=int, default=4)
@@ -564,6 +776,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--log_every_steps", type=int, default=None)
     p.add_argument("--eval_every_steps", type=int, default=None)
     p.add_argument("--save_every_steps", type=int, default=None)
+    p.add_argument(
+        "--max_checkpoints",
+        type=int,
+        default=None,
+        help="Maximum number of periodic `step_*.pt` checkpoints to keep (0 disables step_*.pt copies).",
+    )
     p.add_argument("--val_max_samples", type=int, default=None)
     p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--comet", action=argparse.BooleanOptionalAction, default=None)
@@ -613,6 +831,7 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "log_every_steps": "log_every_steps",
         "eval_every_steps": "eval_every_steps",
         "save_every_steps": "save_every_steps",
+        "max_checkpoints": "max_checkpoints",
         "val_max_samples": "val_max_samples",
         "tensorboard": "tensorboard_enabled",
         "comet": "comet_enabled",

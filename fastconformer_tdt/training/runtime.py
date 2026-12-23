@@ -130,10 +130,14 @@ def unwrap_module(module: nn.Module) -> nn.Module:
 
 
 def resolve_resume_path(output_dir: str, resume_from: Optional[str]) -> Optional[str]:
-    """Resolve `'auto'` -> `<output_dir>/last.pt` or return explicit resume path."""
-    if resume_from == "auto":
-        last_ckpt_path = os.path.join(output_dir, "last.pt")
-        return last_ckpt_path if os.path.exists(last_ckpt_path) else None
+    """Resolve `'auto'`/`'latest'` or a checkpoint directory to `last.pt` or latest `step_*.pt`."""
+    if not resume_from:
+        return None
+    if resume_from in ("auto", "latest") or os.path.isdir(resume_from):
+        search_dir = output_dir if resume_from in ("auto", "latest") else resume_from
+        from fastconformer_tdt.training.checkpoint import find_latest_checkpoint
+
+        return find_latest_checkpoint(search_dir)
     return resume_from
 
 

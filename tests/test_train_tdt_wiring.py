@@ -11,12 +11,17 @@ import torch
 from fastconformer_tdt.augmentation.spec_augment import SpecAugment
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.hydra_config import DataConfig
+from fastconformer_tdt.training.checkpoint import (
+    find_latest_checkpoint,
+    list_step_checkpoints,
+)
 from fastconformer_tdt.training.logging import (
     close_loggers,
     init_loggers,
     log_dev_samples,
     log_metrics,
 )
+from fastconformer_tdt.training.runtime import resolve_resume_path
 from fastconformer_tdt.training import train_tdt as train_tdt_mod
 
 
@@ -235,25 +240,36 @@ def test_train_tdt_cpu_smoke_and_resume(tmp_path: Path):
         log_every_steps=1,
         eval_every_steps=1,
         save_every_steps=1,
+        max_checkpoints=2,
         val_max_samples=2,
         tensorboard_enabled=False,
         comet_enabled=False,
         resume_from="auto",
         warmup_steps=1,
-        anneal_steps=1,
+        anneal_steps=2,
         tdt_chunk_size=1,
     )
+    run_dir = tmp_path / "run"
+    train_cfg.total_steps = 3
     last_ckpt = train_tdt_mod.train_tdt(model_cfg, train_cfg)
     assert Path(last_ckpt).exists()
-    assert (tmp_path / "run" / "best.pt").exists()
-    lines = (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
-    parsed = [json.loads(line) for line in lines]
-    assert any("train/tdt_loss" in r for r in parsed)
-    assert any("val/pnc_wer" in r for r in parsed)
+    assert (run_dir / "best.pt").exists()
+    assert [s for s, _ in list_step_checkpoints(str(run_dir))] == [2, 3]
 
-    # Resume from step 2 to step 3 cleanly
-    train_cfg.total_steps = 3
+    lines = (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    parsed = [json.loads(line) for line in lines]
+    assert any("train/tdt_loss" in r and "train/utts_per_sec" in r for r in parsed)
+    assert any("val/pnc_wer" in r and "val/best_pnc_wer" in r for r in parsed)
+
+    # Delete last.pt to verify auto-resume falls back to highest step_*.pt checkpoint
+    (run_dir / "last.pt").unlink()
+    assert find_latest_checkpoint(str(run_dir)) == str(run_dir / "step_000003.pt")
+    assert resolve_resume_path(str(run_dir), "auto") == str(run_dir / "step_000003.pt")
+
+    train_cfg.total_steps = 4
     train_tdt_mod.train_tdt(model_cfg, train_cfg)
-    lines_after = (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    assert (run_dir / "last.pt").exists()
+    assert [s for s, _ in list_step_checkpoints(str(run_dir))] == [3, 4]
+    lines_after = (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
     steps = [json.loads(line)["step"] for line in lines_after]
-    assert 3 in steps
+    assert 4 in steps
