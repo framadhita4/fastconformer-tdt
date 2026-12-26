@@ -450,3 +450,136 @@ def test_train_tdt_cpu_smoke_and_resume(tmp_path: Path):
     lines_after = (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
     steps = [json.loads(line)["step"] for line in lines_after]
     assert 4 in steps
+
+
+def test_resume_data_seed_rotation_and_cli_seed():
+    assert train_tdt_mod._resolve_resume_data_seed(
+        base_seed=42, start_step=0, resume_count=0, has_sampler_state=False, mode="full"
+    ) == 42
+    assert train_tdt_mod._resolve_resume_data_seed(
+        base_seed=42, start_step=60000, resume_count=1, has_sampler_state=False, mode="full"
+    ) == 60043
+    assert train_tdt_mod._resolve_resume_data_seed(
+        base_seed=42, start_step=62000, resume_count=2, has_sampler_state=False, mode="full"
+    ) == 62044
+    # Preserves base_seed when sampler state is restored or in overfit mode.
+    assert train_tdt_mod._resolve_resume_data_seed(
+        base_seed=42, start_step=60000, resume_count=1, has_sampler_state=True, mode="full"
+    ) == 42
+    assert train_tdt_mod._resolve_resume_data_seed(
+        base_seed=42, start_step=100, resume_count=1, has_sampler_state=False, mode="overfit"
+    ) == 42
+
+    args = train_tdt_mod._parse_args(["--preset", "full", "--seed", "123"])
+    cfg = TrainConfig.full()
+    train_tdt_mod._apply_cli_overrides(cfg, args)
+    assert cfg.seed == 123
+
+    captured = {}
+
+    def fake_build_loader(**kwargs):
+        captured.update(kwargs)
+        return "loader", "sampler"
+
+    cfg.lhotse_shar_dir = "hf://org/ds/train"
+    with patch.object(train_tdt_mod, "build_lhotse_dataloader", side_effect=fake_build_loader):
+        train_tdt_mod._build_train_loader(
+            FastConformerTDTConfig(), cfg, tokenizer=None, rank=0, world_size=1, seed_override=60043
+        )
+    assert captured["seed"] == 60043
+
+
+def test_extract_sampler_state_dict_warns_once_for_constrained_sampler():
+    from fastconformer_tdt.training.checkpoint import extract_sampler_state_dict
+
+    class FakeConstrainedSampler:
+        constraint = object()
+
+        def state_dict(self):
+            raise AssertionError("should not be called when constraint is set")
+
+        def load_state_dict(self, sd):
+            pass
+
+    sampler = FakeConstrainedSampler()
+    logs = []
+    with patch("fastconformer_tdt.training.checkpoint.log", side_effect=logs.append):
+        assert extract_sampler_state_dict(sampler, is_main=True) is None
+        assert extract_sampler_state_dict(sampler, is_main=True) is None
+    assert len(logs) == 1
+    assert "skipping sampler state_dict" in logs[0]
+
+
+def test_resume_from_legacy_checkpoint_without_sampler_or_extra_state(tmp_path: Path):
+    train_manifest = _write_test_manifest(tmp_path, "train", num_samples=4)
+    val_manifest = _write_test_manifest(tmp_path, "val", num_samples=2)
+    model_cfg = FastConformerTDTConfig(
+        num_layers=2,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=16,
+        conv_kernel_size=5,
+        pred_dim=32,
+        pred_num_layers=4,
+        pred_num_heads=2,
+        pred_head_dim=16,
+        gdn_g_rank=8,
+        joint_dim=32,
+        vocab_size=32,
+        attention_block_size=16,
+        pred_attn_window_size=8,
+    )
+    run_dir = tmp_path / "legacy_run"
+    base_cfg = TrainConfig.mini_50h(
+        output_dir=str(run_dir),
+        manifest_path=train_manifest,
+        val_manifest_path=val_manifest,
+        num_workers=0,
+        device="cpu",
+        use_amp=False,
+        amp_dtype="fp32",
+        total_steps=2,
+        max_batch_duration_sec=2.0,
+        grad_accum_steps=1,
+        log_every_steps=1,
+        eval_every_steps=2,
+        save_every_steps=2,
+        max_checkpoints=2,
+        val_max_samples=2,
+        tensorboard_enabled=False,
+        comet_enabled=False,
+        resume_from="auto",
+        warmup_steps=1,
+        anneal_steps=4,
+        tdt_chunk_size=1,
+        seed=42,
+    )
+    last_ckpt = train_tdt_mod.train_tdt(model_cfg, base_cfg)
+
+    # Strip sampler state and new metadata to mimic a pre-patch checkpoint.
+    raw = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+    for k in (
+        "sampler_state_dict",
+        "resume_count",
+        "data_seed",
+        "cumulative_audio_sec",
+        "epoch_audio_sec",
+        "epoch_batches",
+    ):
+        raw.pop(k, None)
+    torch.save(raw, last_ckpt)
+
+    # Resume should load cleanly, rotate data_seed (42 + 2 + 1 = 45), and persist new tracking keys.
+    base_cfg.total_steps = 4
+    train_tdt_mod.train_tdt(model_cfg, base_cfg)
+
+    resumed_ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+    assert resumed_ckpt["global_step"] == 4
+    assert resumed_ckpt["resume_count"] == 1
+    assert resumed_ckpt["data_seed"] == 45
+    assert resumed_ckpt["cumulative_audio_sec"] > 0.0
+    assert resumed_ckpt["epoch_batches"] >= 1
+
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    step3_train = [r for r in rows if r["step"] == 3 and "train/data_seed" in r]
+    assert step3_train and step3_train[-1]["train/data_seed"] == 45.0

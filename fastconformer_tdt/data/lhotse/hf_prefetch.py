@@ -234,7 +234,7 @@ class _PrefetchingHFSharCutSet:
         try:
             _log_hf(
                 f"[HF Shar] Streaming {len(order)} shard(s) "
-                f"(epoch={epoch_key}, prefetch_ahead={eff_ahead}, shuffle={self.shuffle_shards})"
+                f"(epoch={epoch_key}, seed={self.seed}, prefetch_ahead={eff_ahead}, shuffle={self.shuffle_shards})"
             )
             for pos, shard_idx in enumerate(order):
                 _schedule_ahead(pos)

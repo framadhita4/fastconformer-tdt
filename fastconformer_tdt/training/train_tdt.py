@@ -166,13 +166,29 @@ def _log_startup_summary(
     return total_params
 
 
+def _resolve_resume_data_seed(
+    *,
+    base_seed: int,
+    start_step: int,
+    resume_count: int,
+    has_sampler_state: bool,
+    mode: str,
+) -> int:
+    """Return the shared (rank-invariant) data-loading seed, rotating on resume without sampler state."""
+    if mode == "overfit" or start_step <= 0 or has_sampler_state:
+        return int(base_seed)
+    return int(base_seed) + int(start_step) + int(resume_count)
+
+
 def _build_train_loader(
     model_cfg: FastConformerTDTConfig,
     train_cfg: TrainConfig,
     tokenizer: Optional[IndonesianBPETokenizer],
     rank: int,
     world_size: int,
+    seed_override: Optional[int] = None,
 ) -> Tuple[DataLoader, Optional[Any]]:
+    effective_seed = int(train_cfg.seed if seed_override is None else seed_override)
     noise_bank = (
         load_audio_bank(train_cfg.noise_bank_path, target_sr=model_cfg.sample_rate)
         if train_cfg.noise_bank_path
@@ -201,7 +217,7 @@ def _build_train_loader(
             pin_memory=(train_cfg.pin_memory and torch.cuda.is_available()),
             rank=rank,
             world_size=world_size,
-            seed=train_cfg.seed,
+            seed=effective_seed,
             text_mode=train_cfg.text_mode,
             numbers_to_words=train_cfg.numbers_to_words,
             balance_alpha=train_cfg.balance_alpha,
@@ -223,7 +239,7 @@ def _build_train_loader(
             numbers_to_words=train_cfg.numbers_to_words,
             rank=rank,
             world_size=world_size,
-            seed=train_cfg.seed,
+            seed=effective_seed,
             infinite=True,
         )
         return (
@@ -253,7 +269,7 @@ def _build_train_loader(
             records=ds.records,
             max_batch_duration_sec=train_cfg.max_batch_duration_sec,
             alpha=train_cfg.balance_alpha,
-            seed=train_cfg.seed,
+            seed=effective_seed,
             rank=rank,
             world_size=world_size,
         )
@@ -480,7 +496,71 @@ def _run_training(
     )
 
     model, optimizer = fabric.setup(model, optimizer)
-    train_loader, sampler = _build_train_loader(model_cfg, train_cfg, tokenizer, rank, world_size)
+
+    start_step = 0
+    epoch = 0
+    best_metric = float("inf")
+    resume_count = 0
+    cumulative_audio_sec = 0.0
+    epoch_audio_sec = 0.0
+    epoch_batches = 0
+    sampler_state: Optional[Dict[str, Any]] = None
+    comet_restored = False
+    resumed_from_path: Optional[str] = None
+    resume_path = resolve_resume_path(train_cfg.output_dir, train_cfg.resume_from)
+    if resume_path and os.path.isfile(resume_path):
+        state: Dict[str, Any] = {
+            "model_state_dict": model,
+            "optimizer_state_dict": optimizer,
+            "scheduler_state_dict": scheduler,
+        }
+        precision_plugin = fabric.strategy.precision
+        if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
+            state["precision_state_dict"] = precision_plugin
+        ckpt = load_checkpoint(fabric, resume_path, state=state, strict=True)
+        resumed_from_path = resume_path
+        start_step = int(ckpt.get("global_step", ckpt.get("step", 0)))
+        epoch = int(ckpt.get("epoch", 0))
+        best_metric = float(ckpt.get("best_val_wer", best_metric))
+        resume_count = int(ckpt.get("resume_count", 0)) + 1
+        cumulative_audio_sec = float(ckpt.get("cumulative_audio_sec", 0.0))
+        epoch_audio_sec = float(ckpt.get("epoch_audio_sec", 0.0))
+        epoch_batches = int(ckpt.get("epoch_batches", 0))
+        sampler_state = ckpt.get("sampler_state_dict")
+
+        prev_train_cfg = ckpt.get("train_config")
+        if (
+            not train_cfg.comet_experiment_key
+            and prev_train_cfg is not None
+            and getattr(prev_train_cfg, "comet_experiment_key", None)
+        ):
+            train_cfg.comet_experiment_key = prev_train_cfg.comet_experiment_key
+            comet_restored = True
+    elif is_main and train_cfg.resume_from:
+        log(f"[Checkpoint] No existing checkpoint found for resume_from={train_cfg.resume_from!r}; starting fresh.")
+
+    last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
+    best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
+    if start_step >= total_steps:
+        if is_main:
+            log(f"[TDT] Checkpoint already at step {start_step} >= total_steps {total_steps}; nothing to do.")
+        return last_ckpt_path
+
+    data_seed = _resolve_resume_data_seed(
+        base_seed=train_cfg.seed,
+        start_step=start_step,
+        resume_count=resume_count,
+        has_sampler_state=(sampler_state is not None),
+        mode=train_cfg.mode,
+    )
+    train_loader, sampler = _build_train_loader(
+        model_cfg,
+        train_cfg,
+        tokenizer,
+        rank,
+        world_size,
+        seed_override=data_seed,
+    )
     train_loader = fabric.setup_dataloaders(train_loader, use_distributed_sampler=False)
     val_batches = build_val_batches(model_cfg, train_cfg, tokenizer=tokenizer) if is_main else []
 
@@ -501,36 +581,8 @@ def _run_training(
             val_batches=val_batches,
         )
 
-    start_step = 0
-    epoch = 0
-    best_metric = float("inf")
-    resume_path = resolve_resume_path(train_cfg.output_dir, train_cfg.resume_from)
-    if resume_path and os.path.isfile(resume_path):
-        state: Dict[str, Any] = {
-            "model_state_dict": model,
-            "optimizer_state_dict": optimizer,
-            "scheduler_state_dict": scheduler,
-        }
-        precision_plugin = fabric.strategy.precision
-        if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
-            state["precision_state_dict"] = precision_plugin
-        ckpt = load_checkpoint(fabric, resume_path, state=state, strict=True)
-        start_step = int(ckpt.get("global_step", ckpt.get("step", 0)))
-        epoch = int(ckpt.get("epoch", 0))
-        best_metric = float(ckpt.get("best_val_wer", best_metric))
-
-        prev_train_cfg = ckpt.get("train_config")
-        comet_restored = False
-        if (
-            not train_cfg.comet_experiment_key
-            and prev_train_cfg is not None
-            and getattr(prev_train_cfg, "comet_experiment_key", None)
-        ):
-            train_cfg.comet_experiment_key = prev_train_cfg.comet_experiment_key
-            comet_restored = True
-
+    if resumed_from_path is not None:
         sampler_restored = False
-        sampler_state = ckpt.get("sampler_state_dict")
         if sampler_state is not None and sampler is not None and hasattr(sampler, "load_state_dict"):
             try:
                 sampler.load_state_dict(sampler_state)
@@ -540,20 +592,17 @@ def _run_training(
                     log(f"[Checkpoint WARNING] Could not restore sampler state ({exc}); continuing from step {start_step}.")
         if is_main:
             remaining = max(0, total_steps - start_step)
-            log(
-                f"[Checkpoint] Resumed from {resume_path} | step={start_step}/{total_steps} "
-                f"(remaining={remaining}) | epoch={epoch} | best_val_wer={best_metric:.4f} | "
-                f"sampler_restored={sampler_restored} | comet_restored={comet_restored}"
+            seed_note = (
+                f"data_seed={data_seed} (rotated from base_seed={train_cfg.seed}, resume#{resume_count})"
+                if data_seed != int(train_cfg.seed)
+                else f"data_seed={data_seed}"
             )
-    elif is_main and train_cfg.resume_from:
-        log(f"[Checkpoint] No existing checkpoint found for resume_from={train_cfg.resume_from!r}; starting fresh.")
-
-    last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
-    best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
-    if start_step >= total_steps:
-        if is_main:
-            log(f"[TDT] Checkpoint already at step {start_step} >= total_steps {total_steps}; nothing to do.")
-        return last_ckpt_path
+            log(
+                f"[Checkpoint] Resumed from {resumed_from_path} | step={start_step}/{total_steps} "
+                f"(remaining={remaining}) | epoch={epoch} | best_val_wer={best_metric:.4f} | "
+                f"sampler_restored={sampler_restored} | {seed_note} | "
+                f"seen_h={cumulative_audio_sec/3600.0:.1f}h | comet_restored={comet_restored}"
+            )
 
     tb_writer, comet_exp = init_loggers(train_cfg, model_cfg, is_main=is_main, stage_tag="TDT")
     if comet_exp is not None and hasattr(comet_exp, "log_parameter"):
@@ -612,6 +661,8 @@ def _run_training(
                         batch = next(data_iter)
                     except StopIteration:
                         epoch += 1
+                        epoch_audio_sec = 0.0
+                        epoch_batches = 0
                         if sampler is not None and hasattr(sampler, "set_epoch"):
                             sampler.set_epoch(epoch)
                         if is_main:
@@ -624,7 +675,11 @@ def _run_training(
                 wav_lens = batch["waveform_lengths"].to(device, non_blocking=True)
                 targets = batch["targets"].to(device, non_blocking=True)
                 tgt_lens = batch["target_lengths"].to(device, non_blocking=True)
-                step_audio_sec += float(wav_lens.sum().item()) / float(model_cfg.sample_rate)
+                batch_audio_sec = float(wav_lens.sum().item()) / float(model_cfg.sample_rate)
+                step_audio_sec += batch_audio_sec
+                epoch_audio_sec += batch_audio_sec
+                cumulative_audio_sec += batch_audio_sec
+                epoch_batches += 1
                 step_utts += int(wavs.shape[0])
 
                 is_no_sync = accum_idx < grad_accum - 1
@@ -704,7 +759,8 @@ def _run_training(
                 log(
                     f"[step {step:>6d}/{total_steps}] ep={epoch} tdt_loss={step_loss_val:.4f}"
                     f"{gn_str} {lr_str} {steps_per_sec:.2f} step/s "
-                    f"({utts_per_sec:.1f} utt/s, {audio_sec_per_sec:.1f} audio_s/s) "
+                    f"({utts_per_sec:.1f} utt/s, {audio_sec_per_sec:.1f} audio_s/s, "
+                    f"seen={cumulative_audio_sec/3600.0:.1f}h) "
                     f"wait={wait_per_step_sec*1000.0:.0f}ms ({wait_pct:.0f}%){mem_str} "
                     f"elapsed={format_duration(elapsed)} eta={format_duration(eta)}"
                 )
@@ -716,6 +772,9 @@ def _run_training(
                     "train/utts_per_sec": utts_per_sec,
                     "train/audio_sec_per_step": audio_sec_per_step,
                     "train/audio_sec_per_sec": audio_sec_per_sec,
+                    "train/audio_hours": cumulative_audio_sec / 3600.0,
+                    "train/epoch_audio_hours": epoch_audio_sec / 3600.0,
+                    "train/data_seed": float(data_seed),
                     "train/data_wait_sec": wait_per_step_sec,
                     "train/data_wait_pct": wait_pct,
                 }
@@ -739,6 +798,14 @@ def _run_training(
                 interval_audio_sec = 0.0
                 interval_utts = 0
                 interval_data_wait_sec = 0.0
+
+            ckpt_extra_state = {
+                "resume_count": resume_count,
+                "data_seed": data_seed,
+                "cumulative_audio_sec": cumulative_audio_sec,
+                "epoch_audio_sec": epoch_audio_sec,
+                "epoch_batches": epoch_batches,
+            }
 
             if step % train_cfg.eval_every_steps == 0 or step == total_steps:
                 is_best = False
@@ -814,6 +881,7 @@ def _run_training(
                         epoch=epoch,
                         sampler=sampler,
                         fabric=fabric,
+                        extra_state=ckpt_extra_state,
                     )
                     if is_main:
                         log(f"[Checkpoint] Saved best checkpoint: {best_ckpt_path} (val/pnc_wer={best_metric:.4f})")
@@ -833,6 +901,7 @@ def _run_training(
                         epoch=epoch,
                         sampler=sampler,
                         fabric=fabric,
+                        extra_state=ckpt_extra_state,
                     )
                     if is_main:
                         log(f"[Checkpoint] Saved step checkpoint: {step_ckpt_path}")
@@ -854,6 +923,7 @@ def _run_training(
                     epoch=epoch,
                     sampler=sampler,
                     fabric=fabric,
+                    extra_state=ckpt_extra_state,
                 )
                 if is_main:
                     log(f"[Checkpoint] Saved last checkpoint: {last_ckpt_path}")
@@ -962,6 +1032,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--no_muon_decoder", action="store_true")
     p.add_argument("--tdt_chunk_size", type=int, default=4)
     p.add_argument("--total_steps", type=int, default=None)
+    p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", type=str, default=None)
     p.add_argument("--strategy", type=str, default="auto")
     p.add_argument("--amp_dtype", choices=["fp16", "bf16", "fp32", "auto"], default="fp16")
@@ -1019,6 +1090,7 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "optimizer": "optimizer_type",
         "tdt_chunk_size": "tdt_chunk_size",
         "total_steps": "total_steps",
+        "seed": "seed",
         "device": "device",
         "strategy": "strategy",
         "amp_dtype": "amp_dtype",

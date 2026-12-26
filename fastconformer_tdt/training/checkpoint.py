@@ -83,6 +83,15 @@ def extract_sampler_state_dict(
     if sampler is None or not hasattr(sampler, "state_dict") or not hasattr(sampler, "load_state_dict"):
         return None
     if getattr(sampler, "constraint", None) is not None:
+        if is_main and sampler not in _UNCHECKPOINTABLE_SAMPLERS:
+            try:
+                _UNCHECKPOINTABLE_SAMPLERS.add(sampler)
+            except TypeError:
+                pass
+            log(
+                "[Checkpoint] Sampler uses a Lhotse constraint; skipping sampler state_dict "
+                "(model/optimizer/scheduler will still be saved, and resume will rotate data_seed)."
+            )
         return None
     try:
         return sampler.state_dict()
@@ -122,6 +131,7 @@ def save_checkpoint(
     epoch: int = 0,
     sampler: Optional[Any] = None,
     fabric: Optional[lf.Fabric] = None,
+    extra_state: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Save a training/resume checkpoint atomically via Fabric (or fallback)."""
     if fabric is not None:
@@ -133,6 +143,8 @@ def save_checkpoint(
             "best_val_wer": best_val_wer,
             "epoch": epoch,
         }
+        if extra_state:
+            state.update(extra_state)
         if optimizer is not None:
             state["optimizer_state_dict"] = optimizer
         if scheduler is not None:
@@ -155,6 +167,8 @@ def save_checkpoint(
         "best_val_wer": best_val_wer,
         "epoch": epoch,
     }
+    if extra_state:
+        payload.update(extra_state)
     if optimizer is not None:
         payload["optimizer_state_dict"] = optimizer.state_dict()
     if scheduler is not None:
