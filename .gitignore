@@ -27,3 +27,9 @@ gs2_50h
 
 simak-asr-50m-turboctc
 inference*.py
+
+simak-asr-48m-tdt
+checkpoints
+error_analysis
+
+docs/paper_draft.md

@@ -47,6 +47,7 @@ def register_configs() -> None:
     cs.store(group="train", name="overfit_schema", node=TrainConfig.overfit())
     cs.store(group="train", name="mini_schema", node=TrainConfig.mini_50h())
     cs.store(group="train", name="full_schema", node=TrainConfig.full())
+    cs.store(group="train", name="finetune_schema", node=TrainConfig.finetune())
     cs.store(group="data", name="default_schema", node=DataConfig)
 
 
@@ -62,7 +63,15 @@ def to_dataclass_instances(cfg: Any) -> Tuple[FastConformerTDTConfig, TrainConfi
     for key in ("subsampling_layers", "durations"):
         if key in raw_model and isinstance(raw_model[key], list):
             raw_model[key] = tuple(raw_model[key])
-    for key in ("adamw_betas", "freq_mask_num_choices", "time_mask_num_range", "snr_db_range"):
+    for key in (
+        "adamw_betas",
+        "freq_mask_num_choices",
+        "time_mask_num_range",
+        "snr_db_range",
+        "speed_perturb_factors",
+        "lowpass_freq_range",
+        "volume_scale_range",
+    ):
         if key in raw_train and isinstance(raw_train[key], list):
             raw_train[key] = tuple(raw_train[key])
 

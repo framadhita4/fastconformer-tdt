@@ -25,7 +25,7 @@ def convert_checkpoint_to_safetensors(
     target_dtype = dtype_map[dtype]
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    state_dict = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    state_dict = ckpt.get("model_state_dict", ckpt.get("model", ckpt.get("state_dict", ckpt)))
     out_tensors: Dict[str, torch.Tensor] = {}
     for k, v in state_dict.items():
         if not isinstance(v, torch.Tensor):

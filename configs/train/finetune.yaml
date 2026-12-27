@@ -1,0 +1,6 @@
+defaults:
+  - finetune_schema
+  - _self_
+
+comet_enabled: true
+comet_project_name: fastcomformer-tdt

@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from fastconformer_tdt.augmentation.lhotse_aug import build_lhotse_cut_transforms
 from fastconformer_tdt.config import FastConformerTDTConfig, TrainConfig
 from fastconformer_tdt.data.collate import collate_tdt_batch
 from fastconformer_tdt.data.datasets import ManifestDataset
@@ -128,7 +129,10 @@ def _log_startup_summary(
     log(
         f"[TDT] Text/Aug: text_mode={train_cfg.text_mode!r} | numbers_to_words={train_cfg.numbers_to_words} | "
         f"spec_aug={train_cfg.spec_augment_enabled} (warmup={train_cfg.spec_augment_warmup_steps}) | "
-        f"noise_prob={train_cfg.noise_prob}"
+        f"noise_prob={train_cfg.noise_prob} (snr={train_cfg.snr_db_range}, musan={bool(train_cfg.musan_cuts_path)}) | "
+        f"rir_prob={train_cfg.rir_prob} (manifest={bool(train_cfg.rir_recordings_path)}) | "
+        f"speed_prob={train_cfg.speed_perturb_prob} | lowpass_prob={train_cfg.lowpass_prob} | "
+        f"vol_prob={train_cfg.volume_perturb_prob}"
     )
     if tokenizer is not None:
         log(
@@ -195,6 +199,31 @@ def _build_train_loader(
         else []
     )
     if has_lhotse_source(train_cfg, val=False):
+        use_lhotse_cutmix = bool(train_cfg.musan_cuts_path) and train_cfg.noise_prob > 0.0
+        cut_transforms = None
+        if train_cfg.mode != "overfit" and (
+            use_lhotse_cutmix
+            or train_cfg.rir_prob > 0.0
+            or train_cfg.speed_perturb_prob > 0.0
+            or train_cfg.lowpass_prob > 0.0
+            or train_cfg.volume_perturb_prob > 0.0
+        ):
+            cut_transforms = build_lhotse_cut_transforms(
+                sample_rate=model_cfg.sample_rate,
+                noise_cuts_path=train_cfg.musan_cuts_path,
+                noise_prob=train_cfg.noise_prob if use_lhotse_cutmix else 0.0,
+                snr_db_range=train_cfg.snr_db_range,
+                rir_recordings_path=train_cfg.rir_recordings_path,
+                rir_prob=train_cfg.rir_prob,
+                rir_early_only=train_cfg.rir_early_only,
+                speed_perturb_prob=train_cfg.speed_perturb_prob,
+                speed_perturb_factors=train_cfg.speed_perturb_factors,
+                lowpass_prob=train_cfg.lowpass_prob,
+                lowpass_freq_range=train_cfg.lowpass_freq_range,
+                volume_perturb_prob=train_cfg.volume_perturb_prob,
+                volume_scale_range=train_cfg.volume_scale_range,
+                seed="randomized",
+            )
         return build_lhotse_dataloader(
             cuts_path=train_cfg.lhotse_cuts_path,
             recordings_path=train_cfg.lhotse_recordings_path,
@@ -206,7 +235,7 @@ def _build_train_loader(
             max_duration_sec=train_cfg.max_duration_sec,
             filter_ctc_invalid=False,
             tokenizer=tokenizer,
-            noise_prob=train_cfg.noise_prob,
+            noise_prob=0.0 if use_lhotse_cutmix else train_cfg.noise_prob,
             noise_snr_range=train_cfg.snr_db_range,
             noise_bank=noise_bank,
             num_buckets=train_cfg.lhotse_num_buckets,
@@ -222,6 +251,7 @@ def _build_train_loader(
             numbers_to_words=train_cfg.numbers_to_words,
             balance_alpha=train_cfg.balance_alpha,
             corpus_weights=train_cfg.corpus_weights,
+            cut_transforms=cut_transforms,
         )
 
     if train_cfg.shard_urls:
@@ -955,7 +985,7 @@ def train_tdt(model_cfg: FastConformerTDTConfig, train_cfg: TrainConfig) -> str:
 
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train FastConformer-TDT (~48.42M)")
-    p.add_argument("--preset", choices=["overfit", "mini", "full"], default="full")
+    p.add_argument("--preset", choices=["overfit", "mini", "full", "finetune"], default="full")
 
     # Multi-source & streaming data arguments (repeatable, space- or comma-separated)
     p.add_argument(
@@ -1018,6 +1048,18 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max_duration_sec", type=float, default=None)
     p.add_argument("--text_mode", choices=["pnc", "lowercase"], default=None)
     p.add_argument("--numbers_to_words", action=argparse.BooleanOptionalAction, default=None)
+
+    # Lhotse-native on-the-fly augmentation arguments
+    p.add_argument("--musan_cuts_path", type=str, default=None, help="Comma-separated Lhotse noise CutSet/RecordingSet manifests for CutMix.")
+    p.add_argument("--rir_recordings_path", type=str, default=None, help="Comma-separated Lhotse RIR RecordingSet/CutSet manifests for ReverbWithImpulseResponse.")
+    p.add_argument("--noise_prob", type=float, default=None)
+    p.add_argument("--snr_min", type=float, default=None)
+    p.add_argument("--snr_max", type=float, default=None)
+    p.add_argument("--rir_prob", type=float, default=None)
+    p.add_argument("--rir_early_only", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--speed_perturb_prob", type=float, default=None)
+    p.add_argument("--lowpass_prob", type=float, default=None)
+    p.add_argument("--volume_perturb_prob", type=float, default=None)
 
     # Model / optimizer / runtime
     p.add_argument("--tokenizer", type=str, default=None)
@@ -1084,6 +1126,14 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "max_duration_sec": "max_duration_sec",
         "text_mode": "text_mode",
         "numbers_to_words": "numbers_to_words",
+        "musan_cuts_path": "musan_cuts_path",
+        "rir_recordings_path": "rir_recordings_path",
+        "noise_prob": "noise_prob",
+        "rir_prob": "rir_prob",
+        "rir_early_only": "rir_early_only",
+        "speed_perturb_prob": "speed_perturb_prob",
+        "lowpass_prob": "lowpass_prob",
+        "volume_perturb_prob": "volume_perturb_prob",
         "tokenizer": "tokenizer_path",
         "output_dir": "output_dir",
         "resume_from": "resume_from",
@@ -1110,6 +1160,13 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         if val is not None:
             setattr(train_cfg, cfg_name, val)
 
+    if args.snr_min is not None or args.snr_max is not None:
+        cur_lo, cur_hi = train_cfg.snr_db_range
+        train_cfg.snr_db_range = (
+            float(cur_lo if args.snr_min is None else args.snr_min),
+            float(cur_hi if args.snr_max is None else args.snr_max),
+        )
+
     train_cfg.muon_decoder = not args.no_muon_decoder
     return train_cfg
 
@@ -1124,6 +1181,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         train_cfg = TrainConfig.overfit()
     elif args.preset == "mini":
         train_cfg = TrainConfig.mini_50h()
+    elif args.preset == "finetune":
+        train_cfg = TrainConfig.finetune()
     else:
         train_cfg = TrainConfig.full()
 

@@ -242,6 +242,7 @@ def build_lhotse_dataloader(
     numbers_to_words: Optional[bool] = False,
     balance_alpha: Optional[float] = None,
     corpus_weights: Optional[Union[str, Sequence[float]]] = None,
+    cut_transforms: Optional[Sequence[Callable[[Any], Any]]] = None,
 ) -> Tuple[DataLoader, Any]:
     """Build a PyTorch `DataLoader` backed by lazy Lhotse `CutSet` + `DynamicBucketingSampler`."""
     cuts = load_lhotse_cuts(
@@ -313,6 +314,7 @@ def build_lhotse_dataloader(
         noise_bank=noise_bank,
         text_mode=text_mode,
         numbers_to_words=numbers_to_words,
+        cut_transforms=cut_transforms,
     )
     loader = DataLoader(
         dataset,

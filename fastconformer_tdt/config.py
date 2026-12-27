@@ -214,6 +214,17 @@ class TrainConfig:
     noise_prob: float = 0.15
     noise_bank_path: Optional[str] = None
     snr_db_range: Tuple[float, float] = (0.0, 20.0)
+    # Lhotse-native on-the-fly augmentation (used with Lhotse CutSet/Shar dataloading)
+    musan_cuts_path: Optional[str] = None
+    rir_recordings_path: Optional[str] = None
+    rir_prob: float = 0.0
+    rir_early_only: bool = False
+    speed_perturb_prob: float = 0.0
+    speed_perturb_factors: Tuple[float, ...] = (0.85, 0.9, 1.0, 1.1, 1.15)
+    lowpass_prob: float = 0.0
+    lowpass_freq_range: Tuple[float, float] = (3500.0, 6000.0)
+    volume_perturb_prob: float = 0.0
+    volume_scale_range: Tuple[float, float] = (0.5, 1.5)
 
     # Gate / overfit settings
     overfit_steps: int = 500
@@ -306,6 +317,47 @@ class TrainConfig:
             eval_every_steps=500,
             save_every_steps=1000,
             resume_from="auto",
+            comet_enabled=True,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    @classmethod
+    def finetune(cls, **overrides) -> "TrainConfig":
+        """Fine-tuning recipe from averaged checkpoint using Lhotse-native augmentations."""
+        cfg = cls(
+            mode="finetune",
+            optimizer_type="adamw",
+            muon_decoder=False,
+            max_batch_duration_sec=120.0,
+            grad_accum_steps=4,
+            tdt_chunk_size=4,
+            initial_lr=2e-6,
+            max_lr=2e-5,
+            final_lr=1e-6,
+            warmup_steps=500,
+            anneal_steps=14_500,
+            grad_clip_norm=1.0,
+            spec_augment_enabled=True,
+            spec_augment_warmup_steps=0,
+            freq_mask_max=15,
+            time_mask_max=40,
+            time_mask_width_ratio=0.03,
+            time_mask_num_range=(1, 2),
+            noise_prob=0.40,
+            snr_db_range=(0.0, 20.0),
+            rir_prob=0.20,
+            rir_early_only=False,
+            speed_perturb_prob=0.30,
+            speed_perturb_factors=(0.85, 0.9, 1.0, 1.1, 1.15),
+            lowpass_prob=0.15,
+            lowpass_freq_range=(3500.0, 6000.0),
+            volume_perturb_prob=0.0,
+            log_every_steps=100,
+            eval_every_steps=500,
+            save_every_steps=1000,
+            max_checkpoints=5,
             comet_enabled=True,
         )
         for k, v in overrides.items():

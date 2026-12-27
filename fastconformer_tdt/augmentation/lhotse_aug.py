@@ -1,0 +1,292 @@
+"""Lhotse-native augmentation transforms and MUSAN (SLR17) / RIR (SLR28) recipe helpers."""
+
+import os
+import random
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from fastconformer_tdt.data.lhotse.common import _require_lhotse
+
+# Default augmentation presets aligned with the FastConformer-TDT fine-tuning recipe.
+DEFAULT_SPEED_FACTORS: Tuple[float, ...] = (0.85, 0.9, 1.0, 1.1, 1.15)
+DEFAULT_LOWPASS_FREQ_RANGE: Tuple[float, float] = (3500.0, 6000.0)
+DEFAULT_VOLUME_SCALE_RANGE: Tuple[float, float] = (0.5, 1.5)
+
+
+def prepare_musan_manifests(
+    musan_dir: Union[str, os.PathLike],
+    output_dir: Union[str, os.PathLike],
+    *,
+    download: bool = False,
+    parts: Sequence[str] = ("music", "speech", "noise"),
+    use_vocals: bool = True,
+    sample_rate: Optional[int] = 16000,
+) -> Dict[str, Any]:
+    """Download (optional) and prepare MUSAN (SLR17) via `lhotse.recipes.musan`.
+
+    Saves individual part manifests (written by Lhotse) plus a combined
+    `musan_cuts.jsonl.gz` ready for `CutMix`.
+    """
+    lhotse, _ = _require_lhotse()
+    from lhotse.recipes import download_musan, prepare_musan
+
+    musan_path = os.fspath(musan_dir)
+    out_path = os.fspath(output_dir)
+    os.makedirs(out_path, exist_ok=True)
+
+    if download:
+        corpus_root = download_musan(target_dir=musan_path)
+    else:
+        corpus_root = musan_path
+
+    manifests = prepare_musan(
+        corpus_dir=corpus_root,
+        output_dir=out_path,
+        parts=tuple(parts),
+        use_vocals=use_vocals,
+    )
+
+    cut_sets = []
+    for part_name, part_dict in manifests.items():
+        recs = part_dict["recordings"]
+        if sample_rate is not None:
+            recs = recs.resample(sample_rate)
+        cs = lhotse.CutSet.from_manifests(recordings=recs)
+        cut_sets.append(cs)
+
+    combined_cuts = lhotse.CutSet.from_cuts(
+        c for cs in cut_sets for c in cs
+    )
+    combined_path = os.path.join(out_path, "musan_cuts.jsonl.gz")
+    combined_cuts.to_file(combined_path)
+    return {
+        "parts": manifests,
+        "musan_cuts_path": combined_path,
+        "num_cuts": len(combined_cuts),
+    }
+
+
+def prepare_rir_manifests(
+    rir_dir: Union[str, os.PathLike],
+    output_dir: Union[str, os.PathLike],
+    *,
+    download: bool = False,
+    parts: Sequence[str] = ("real_rir", "sim_rir"),
+    sample_rate: Optional[int] = 16000,
+) -> Dict[str, Any]:
+    """Download (optional) and prepare RIRs/Noises (SLR28) via `lhotse.recipes.rir_noise`.
+
+    Saves combined `rir_recordings.jsonl.gz` (for `ReverbWithImpulseResponse`) and,
+    if noise parts (`point_noise`, `iso_noise`) are included, `rir_noise_cuts.jsonl.gz`.
+    """
+    lhotse, _ = _require_lhotse()
+    from lhotse.recipes import download_rir_noise, prepare_rir_noise
+
+    rir_path = os.fspath(rir_dir)
+    out_path = os.fspath(output_dir)
+    os.makedirs(out_path, exist_ok=True)
+
+    if download:
+        corpus_root = download_rir_noise(target_dir=rir_path)
+    else:
+        corpus_root = rir_path
+
+    manifests = prepare_rir_noise(
+        corpus_dir=corpus_root,
+        output_dir=out_path,
+        parts=tuple(parts),
+    )
+
+    rir_recs_all = []
+    noise_cuts_all = []
+    for part_name, part_dict in manifests.items():
+        if "recordings" in part_dict:
+            recs = part_dict["recordings"]
+            if sample_rate is not None:
+                recs = recs.resample(sample_rate)
+            if "rir" in part_name:
+                rir_recs_all.extend(list(recs))
+            else:
+                noise_cuts_all.extend(list(lhotse.CutSet.from_manifests(recordings=recs)))
+        elif "cuts" in part_dict and "noise" in part_name:
+            cs = part_dict["cuts"]
+            if sample_rate is not None:
+                cs = cs.resample(sample_rate)
+            noise_cuts_all.extend(list(cs))
+
+    result: Dict[str, Any] = {"parts": manifests}
+    if rir_recs_all:
+        rir_set = lhotse.RecordingSet.from_recordings(rir_recs_all)
+        rir_out = os.path.join(out_path, "rir_recordings.jsonl.gz")
+        rir_set.to_file(rir_out)
+        result["rir_recordings_path"] = rir_out
+        result["num_rirs"] = len(rir_set)
+
+    if noise_cuts_all:
+        noise_set = lhotse.CutSet.from_cuts(noise_cuts_all)
+        noise_out = os.path.join(out_path, "rir_noise_cuts.jsonl.gz")
+        noise_set.to_file(noise_out)
+        result["rir_noise_cuts_path"] = noise_out
+        result["num_noise_cuts"] = len(noise_set)
+
+    return result
+
+
+def _split_paths(path_spec: str) -> List[str]:
+    return [p.strip() for p in str(path_spec).split(",") if p.strip()]
+
+
+def load_lhotse_noise_cuts(
+    path_spec: str,
+    sample_rate: int = 16000,
+):
+    """Load one or more comma-separated Lhotse noise `CutSet` or `RecordingSet` manifests (eager metadata)."""
+    lhotse, _ = _require_lhotse()
+    all_cuts = []
+    for path in _split_paths(path_spec):
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Lhotse noise manifest not found: {path}")
+        try:
+            cs = lhotse.CutSet.from_file(path).to_eager()
+        except Exception:
+            recs = lhotse.RecordingSet.from_file(path).to_eager()
+            cs = lhotse.CutSet.from_manifests(recordings=recs)
+        if sample_rate is not None:
+            cs = cs.resample(sample_rate)
+        all_cuts.extend(list(cs))
+    return lhotse.CutSet.from_cuts(all_cuts)
+
+
+def load_lhotse_rir_recordings(
+    path_spec: str,
+    sample_rate: Optional[int] = 16000,
+):
+    """Load one or more comma-separated Lhotse RIR `RecordingSet` or `CutSet` manifests (eager metadata)."""
+    lhotse, _ = _require_lhotse()
+    all_recs = []
+    for path in _split_paths(path_spec):
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Lhotse RIR manifest not found: {path}")
+        try:
+            recs = lhotse.RecordingSet.from_file(path).to_eager()
+        except Exception:
+            cs = lhotse.CutSet.from_file(path).to_eager()
+            recs = lhotse.RecordingSet.from_recordings(
+                c.recording for c in cs if getattr(c, "recording", None) is not None
+            )
+        if sample_rate is not None:
+            recs = recs.resample(sample_rate)
+        all_recs.extend(list(recs))
+    return lhotse.RecordingSet.from_recordings(all_recs)
+
+
+def build_lhotse_cut_transforms(
+    *,
+    sample_rate: int = 16000,
+    noise_cuts: Optional[Any] = None,
+    noise_cuts_path: Optional[str] = None,
+    noise_prob: float = 0.0,
+    snr_db_range: Tuple[float, float] = (0.0, 20.0),
+    rir_recordings: Optional[Any] = None,
+    rir_recordings_path: Optional[str] = None,
+    rir_prob: float = 0.0,
+    rir_early_only: bool = False,
+    speed_perturb_prob: float = 0.0,
+    speed_perturb_factors: Sequence[float] = DEFAULT_SPEED_FACTORS,
+    lowpass_prob: float = 0.0,
+    lowpass_freq_range: Tuple[float, float] = DEFAULT_LOWPASS_FREQ_RANGE,
+    volume_perturb_prob: float = 0.0,
+    volume_scale_range: Tuple[float, float] = DEFAULT_VOLUME_SCALE_RANGE,
+    seed: Union[int, str] = "randomized",
+) -> List[Callable[[Any], Any]]:
+    """Build ordered list of native Lhotse `cut_transforms` for on-the-fly ASR augmentation.
+
+    Order:
+        1. `PerturbSpeed` (updates durations & supervision timestamps before mixing/reverb)
+        2. `ReverbWithImpulseResponse` (uses SLR28 RIRs, or Lhotse `FastRandomRIRGenerator` when None)
+        3. `CutMix` (additive noise from MUSAN/etc., `pad_to_longest=False`)
+        4. `LowpassUsingResampling` (lightweight mic/bandwidth simulation)
+        5. `PerturbVolume` (optional gain jitter)
+    """
+    _require_lhotse()
+    from lhotse.dataset.cut_transforms import (
+        CutMix,
+        LowpassUsingResampling,
+        PerturbSpeed,
+        PerturbVolume,
+        ReverbWithImpulseResponse,
+    )
+
+    transforms: List[Callable[[Any], Any]] = []
+
+    if speed_perturb_prob > 0.0:
+        factors = tuple(float(f) for f in speed_perturb_factors)
+        if not factors:
+            raise ValueError("speed_perturb_factors must be non-empty when speed_perturb_prob > 0.")
+        rng_speed = random.Random(seed) if isinstance(seed, int) else None
+        transforms.append(
+            PerturbSpeed(
+                factors=factors,
+                p=float(speed_perturb_prob),
+                randgen=rng_speed,
+                preserve_id=True,
+            )
+        )
+
+    if rir_prob > 0.0:
+        if rir_recordings is None and rir_recordings_path:
+            rir_recordings = load_lhotse_rir_recordings(
+                rir_recordings_path, sample_rate=sample_rate
+            )
+        rng_rir = random.Random(seed + 1) if isinstance(seed, int) else None
+        transforms.append(
+            ReverbWithImpulseResponse(
+                rir_recordings=rir_recordings,
+                p=float(rir_prob),
+                normalize_output=True,
+                early_only=bool(rir_early_only),
+                randgen=rng_rir,
+                preserve_id=True,
+            )
+        )
+
+    if noise_prob > 0.0:
+        if noise_cuts is None and noise_cuts_path:
+            noise_cuts = load_lhotse_noise_cuts(noise_cuts_path, sample_rate=sample_rate)
+        if noise_cuts is not None and len(noise_cuts) > 0:
+            mix_seed = (seed + 2) if isinstance(seed, int) else seed
+            transforms.append(
+                CutMix(
+                    cuts=noise_cuts,
+                    snr=(float(snr_db_range[0]), float(snr_db_range[1])),
+                    p=float(noise_prob),
+                    pad_to_longest=False,
+                    random_mix_offset=True,
+                    preserve_id=True,
+                    seed=mix_seed,
+                )
+            )
+
+    if lowpass_prob > 0.0:
+        lp_seed = (seed + 3) if isinstance(seed, int) else seed
+        transforms.append(
+            LowpassUsingResampling(
+                p=float(lowpass_prob),
+                frequencies_interval=(float(lowpass_freq_range[0]), float(lowpass_freq_range[1])),
+                seed=lp_seed,
+                preserve_id=True,
+            )
+        )
+
+    if volume_perturb_prob > 0.0:
+        rng_vol = random.Random(seed + 4) if isinstance(seed, int) else None
+        transforms.append(
+            PerturbVolume(
+                p=float(volume_perturb_prob),
+                scale_low=float(volume_scale_range[0]),
+                scale_high=float(volume_scale_range[1]),
+                randgen=rng_vol,
+                preserve_id=True,
+            )
+        )
+
+    return transforms
