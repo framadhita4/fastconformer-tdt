@@ -154,8 +154,14 @@ def export_cutset_to_shar(
     audio_format: str = "flac",
     sample_rate: Optional[int] = 16000,
     chunk_sec: Optional[float] = None,
+    mono_channel: Optional[int] = 0,
 ) -> Dict[str, Any]:
-    """Export a Lhotse CutSet (or manifest path) to Lhotse Shar shards for low-RAM streaming."""
+    """Export a Lhotse CutSet (or manifest path) to Lhotse Shar shards for low-RAM streaming.
+
+    When `mono_channel` is set (default `0`), multi-channel recordings (e.g., 30-ch SLR28
+    microphone-array RIRs) are reduced to that single channel without phase-smearing downmix,
+    avoiding FLAC/FFmpeg's 8-channel limit and shrinking shard size / rolling-buffer RAM.
+    """
     lhotse, _ = _require_lhotse()
     if shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size}")
@@ -165,6 +171,17 @@ def export_cutset_to_shar(
     else:
         cs = source
 
+    if mono_channel is not None:
+        ch_idx = int(mono_channel)
+
+        def _to_single_channel(cut: Any) -> Any:
+            if int(getattr(cut, "num_channels", 1) or 1) <= 1:
+                return cut
+            split_cuts = cut.to_mono(mono_downmix=False)
+            return split_cuts[min(ch_idx, len(split_cuts) - 1)]
+
+        cs = cs.map(_to_single_channel)
+
     if sample_rate is not None:
         cs = cs.resample(sample_rate)
 
@@ -173,13 +190,15 @@ def export_cutset_to_shar(
 
     out_path = os.fspath(output_dir)
     os.makedirs(out_path, exist_ok=True)
-    cs = cs.to_eager()
-    cs.to_shar(
+    written = cs.to_shar(
         output_dir=out_path,
         fields={"recording": str(audio_format)},
         shard_size=int(shard_size),
     )
-    return {"output_dir": out_path, "num_cuts": len(cs)}
+    num_cuts = sum(
+        1 for p in written.get("cuts", []) for _ in lhotse.CutSet.from_jsonl_lazy(p)
+    )
+    return {"output_dir": out_path, "num_cuts": num_cuts}
 
 
 class _RollingCutStream:

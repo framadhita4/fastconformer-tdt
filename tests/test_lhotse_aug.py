@@ -320,3 +320,23 @@ def test_streaming_shar_rir_and_cutmix_auto_detected_and_bounded(tmp_path):
     cfg = _apply_cli_overrides(TrainConfig.finetune(), args)
     assert cfg.aug_stream_buffer_size == 128
     assert cfg.aug_stream_refresh_every == 8
+
+
+def test_export_cutset_to_shar_handles_30ch_rir_as_mono_ch0(tmp_path):
+    sr = 16000
+    arr = np.zeros((4000, 30), dtype=np.float32)
+    arr[0, 0] = 1.0
+    arr[500, 0] = 0.4
+    arr[100, 1] = 1.0  # different peak on channel 1 to verify no averaging/smearing
+    wav = str(tmp_path / "mc30_rir.wav")
+    sf.write(wav, arr, sr)
+    cs = lhotse.CutSet.from_manifests(
+        recordings=lhotse.RecordingSet.from_recordings([lhotse.Recording.from_file(wav, recording_id="mc30")])
+    )
+    out_dir = str(tmp_path / "mc30_shar")
+    info = export_cutset_to_shar(cs, out_dir, shard_size=2, audio_format="flac", sample_rate=sr)
+    assert info["num_cuts"] == 1
+    loaded = next(iter(lhotse.CutSet.from_shar(in_dir=out_dir)))
+    audio = loaded.load_audio()
+    assert audio.shape == (1, 4000)
+    assert int(np.argmax(np.abs(audio))) == 0
