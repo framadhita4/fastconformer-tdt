@@ -23,6 +23,7 @@ from fastconformer_tdt.preprocessing.audio import load_audio_bank
 from fastconformer_tdt.preprocessing.text import IndonesianBPETokenizer
 from fastconformer_tdt.training.checkpoint import (
     load_checkpoint,
+    load_model_weights,
     prune_old_checkpoints,
     save_checkpoint,
 )
@@ -537,6 +538,7 @@ def _run_training(
     sampler_state: Optional[Dict[str, Any]] = None
     comet_restored = False
     resumed_from_path: Optional[str] = None
+    initialized_from_path: Optional[str] = None
     resume_path = resolve_resume_path(train_cfg.output_dir, train_cfg.resume_from)
     if resume_path and os.path.isfile(resume_path):
         state: Dict[str, Any] = {
@@ -547,27 +549,56 @@ def _run_training(
         precision_plugin = fabric.strategy.precision
         if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
             state["precision_state_dict"] = precision_plugin
-        ckpt = load_checkpoint(fabric, resume_path, state=state, strict=True)
-        resumed_from_path = resume_path
-        start_step = int(ckpt.get("global_step", ckpt.get("step", 0)))
-        epoch = int(ckpt.get("epoch", 0))
-        best_metric = float(ckpt.get("best_val_wer", best_metric))
-        resume_count = int(ckpt.get("resume_count", 0)) + 1
-        cumulative_audio_sec = float(ckpt.get("cumulative_audio_sec", 0.0))
-        epoch_audio_sec = float(ckpt.get("epoch_audio_sec", 0.0))
-        epoch_batches = int(ckpt.get("epoch_batches", 0))
-        sampler_state = ckpt.get("sampler_state_dict")
+        try:
+            ckpt = load_checkpoint(fabric, resume_path, state=state, strict=True)
+        except KeyError as exc:
+            if "optimizer_state_dict" not in str(exc):
+                raise
+            if train_cfg.mode != "finetune":
+                raise KeyError(
+                    f"Checkpoint {resume_path!r} does not contain 'optimizer_state_dict' (weights-only checkpoint). "
+                    f"Use `init_from={resume_path}` (or `--init_from {resume_path}`) to initialize weights "
+                    f"without resuming optimizer/scheduler state."
+                ) from exc
+            load_model_weights(fabric, resume_path, model, strict=True)
+            initialized_from_path = resume_path
+            if is_main:
+                log(
+                    f"[Checkpoint] Weights-only checkpoint detected ({resume_path}); "
+                    f"loaded model weights and starting fresh at step 0 with new optimizer/scheduler/Comet."
+                )
+        else:
+            resumed_from_path = resume_path
+            start_step = int(ckpt.get("global_step", ckpt.get("step", 0)))
+            epoch = int(ckpt.get("epoch", 0))
+            best_metric = float(ckpt.get("best_val_wer", best_metric))
+            resume_count = int(ckpt.get("resume_count", 0)) + 1
+            cumulative_audio_sec = float(ckpt.get("cumulative_audio_sec", 0.0))
+            epoch_audio_sec = float(ckpt.get("epoch_audio_sec", 0.0))
+            epoch_batches = int(ckpt.get("epoch_batches", 0))
+            sampler_state = ckpt.get("sampler_state_dict")
 
-        prev_train_cfg = ckpt.get("train_config")
-        if (
-            not train_cfg.comet_experiment_key
-            and prev_train_cfg is not None
-            and getattr(prev_train_cfg, "comet_experiment_key", None)
-        ):
-            train_cfg.comet_experiment_key = prev_train_cfg.comet_experiment_key
-            comet_restored = True
-    elif is_main and train_cfg.resume_from:
+            prev_train_cfg = ckpt.get("train_config")
+            if (
+                not train_cfg.comet_experiment_key
+                and prev_train_cfg is not None
+                and getattr(prev_train_cfg, "comet_experiment_key", None)
+            ):
+                train_cfg.comet_experiment_key = prev_train_cfg.comet_experiment_key
+                comet_restored = True
+    elif is_main and train_cfg.resume_from and not train_cfg.init_from:
         log(f"[Checkpoint] No existing checkpoint found for resume_from={train_cfg.resume_from!r}; starting fresh.")
+
+    if resumed_from_path is None and initialized_from_path is None and train_cfg.init_from:
+        if not os.path.isfile(train_cfg.init_from):
+            raise FileNotFoundError(f"init_from checkpoint not found: {train_cfg.init_from}")
+        load_model_weights(fabric, train_cfg.init_from, model, strict=True)
+        initialized_from_path = train_cfg.init_from
+        if is_main:
+            log(
+                f"[Checkpoint] Initialized model weights from {train_cfg.init_from} "
+                f"(starting fresh at step 0 with new optimizer/scheduler)."
+            )
 
     last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
     best_ckpt_path = os.path.join(train_cfg.output_dir, "best.pt")
@@ -1065,6 +1096,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--tokenizer", type=str, default=None)
     p.add_argument("--output_dir", type=str, default="checkpoints/tdt")
     p.add_argument(
+        "--init_from",
+        type=str,
+        default=None,
+        help="Weights-only checkpoint path (e.g., averaged/SWA `.pt`) to initialize model weights without resuming optimizer/step.",
+    )
+    p.add_argument(
         "--resume_from",
         type=str,
         default=None,
@@ -1136,6 +1173,7 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "volume_perturb_prob": "volume_perturb_prob",
         "tokenizer": "tokenizer_path",
         "output_dir": "output_dir",
+        "init_from": "init_from",
         "resume_from": "resume_from",
         "optimizer": "optimizer_type",
         "tdt_chunk_size": "tdt_chunk_size",

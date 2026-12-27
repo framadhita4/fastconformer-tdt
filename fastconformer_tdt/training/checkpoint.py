@@ -193,3 +193,27 @@ def load_checkpoint(
         with safe_globals(list(_SAFE_CHECKPOINT_GLOBALS)):
             return fabric.load(path, state=state, strict=strict)
     return fabric.load(path, state=state, strict=strict)
+
+
+def load_model_weights(
+    fabric: lf.Fabric,
+    path: str,
+    model: torch.nn.Module,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Load only model weights from a checkpoint (e.g., averaged/SWA `.pt`) without optimizer state."""
+    ckpt = load_checkpoint(fabric, path, state=None, strict=False)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Expected checkpoint dict from {path}, got {type(ckpt).__name__}")
+    raw_sd = ckpt.get("model_state_dict", ckpt.get("model", ckpt.get("state_dict", ckpt)))
+    if not isinstance(raw_sd, dict):
+        raise ValueError(f"Expected model state_dict mapping in {path}, got {type(raw_sd).__name__}")
+    cleaned_sd = {
+        k.removeprefix("_orig_mod.").removeprefix("module."): v
+        for k, v in raw_sd.items()
+        if isinstance(v, torch.Tensor)
+    }
+    if not cleaned_sd:
+        raise ValueError(f"No tensor parameters found in checkpoint: {path}")
+    unwrap_module(model).load_state_dict(cleaned_sd, strict=strict)
+    return ckpt

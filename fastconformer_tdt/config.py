@@ -155,6 +155,7 @@ class TrainConfig:
     strategy: str = "auto"   # Lightning Fabric strategy ("auto", "ddp", etc.)
     smoke_test: bool = False
     mode: str = "full"       # "overfit", "mini", "full"
+    init_from: Optional[str] = None
     resume_from: Optional[str] = None
 
     # Data & batching (streaming Lhotse Shar)

@@ -583,3 +583,100 @@ def test_resume_from_legacy_checkpoint_without_sampler_or_extra_state(tmp_path: 
     rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     step3_train = [r for r in rows if r["step"] == 3 and "train/data_seed" in r]
     assert step3_train and step3_train[-1]["train/data_seed"] == 45.0
+
+
+def test_finetune_weights_only_init_and_resume_fallback(tmp_path: Path):
+    from fastconformer_tdt.models.tdt import FastConformerTDT
+
+    train_manifest = _write_test_manifest(tmp_path, "train", num_samples=4)
+    val_manifest = _write_test_manifest(tmp_path, "val", num_samples=2)
+    model_cfg = FastConformerTDTConfig(
+        num_layers=2,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=16,
+        conv_kernel_size=5,
+        pred_dim=32,
+        pred_num_layers=4,
+        pred_num_heads=2,
+        pred_head_dim=16,
+        gdn_g_rank=8,
+        joint_dim=32,
+        vocab_size=32,
+        attention_block_size=16,
+        pred_attn_window_size=8,
+    )
+    torch.manual_seed(7)
+    src_model = FastConformerTDT(model_cfg)
+    avg_path = tmp_path / "avg_last3.pt"
+    torch.save(
+        {
+            "model_state_dict": {f"module.{k}": v.detach().clone() for k, v in src_model.state_dict().items()},
+            "model_config": model_cfg,
+            "train_config": TrainConfig.full(comet_experiment_key="old-exp-key"),
+            "global_step": 87000,
+            "best_val_wer": 0.12,
+            "epoch": 5,
+        },
+        avg_path,
+    )
+
+    common_kwargs = dict(
+        manifest_path=train_manifest,
+        val_manifest_path=val_manifest,
+        num_workers=0,
+        device="cpu",
+        use_amp=False,
+        amp_dtype="fp32",
+        total_steps=2,
+        max_batch_duration_sec=2.0,
+        grad_accum_steps=1,
+        log_every_steps=1,
+        eval_every_steps=2,
+        save_every_steps=2,
+        max_checkpoints=2,
+        val_max_samples=2,
+        tensorboard_enabled=False,
+        comet_enabled=False,
+        warmup_steps=1,
+        anneal_steps=2,
+        tdt_chunk_size=1,
+        seed=42,
+    )
+
+    # 1) Explicit init_from starts fresh at step 0 without inheriting old global_step or comet_experiment_key.
+    ft_init_dir = tmp_path / "ft_init"
+    init_cfg = TrainConfig.finetune(
+        output_dir=str(ft_init_dir),
+        init_from=str(avg_path),
+        resume_from=None,
+        **common_kwargs,
+    )
+    last_ckpt = train_tdt_mod.train_tdt(model_cfg, init_cfg)
+    saved = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+    assert saved["global_step"] == 2
+    assert saved["resume_count"] == 0
+    assert saved["train_config"].comet_experiment_key is None
+    assert "optimizer_state_dict" in saved
+
+    # 2) Passing avg_last3.pt via resume_from in finetune mode falls back cleanly to weights-only init.
+    ft_fallback_dir = tmp_path / "ft_fallback"
+    fb_cfg = TrainConfig.finetune(
+        output_dir=str(ft_fallback_dir),
+        resume_from=str(avg_path),
+        **common_kwargs,
+    )
+    fb_last = train_tdt_mod.train_tdt(model_cfg, fb_cfg)
+    fb_saved = torch.load(fb_last, map_location="cpu", weights_only=False)
+    assert fb_saved["global_step"] == 2
+    assert fb_saved["resume_count"] == 0
+    assert fb_saved["train_config"].comet_experiment_key is None
+
+    # 3) Non-finetune mode still fails loudly with a helpful message mentioning init_from.
+    full_cfg = TrainConfig.full(
+        output_dir=str(tmp_path / "full_fail"),
+        resume_from=str(avg_path),
+        **common_kwargs,
+    )
+    with pytest.raises(KeyError, match="init_from"):
+        train_tdt_mod.train_tdt(model_cfg, full_cfg)
