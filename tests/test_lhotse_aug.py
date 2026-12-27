@@ -12,7 +12,10 @@ import torch
 lhotse = pytest.importorskip("lhotse")
 
 from fastconformer_tdt.augmentation import (
+    StreamingCutMix,
+    StreamingReverbWithRIR,
     build_lhotse_cut_transforms,
+    export_cutset_to_shar,
     load_lhotse_noise_cuts,
     load_lhotse_rir_recordings,
 )
@@ -227,3 +230,93 @@ def test_prepare_aug_data_cli_help():
     assert "--musan_dir" in res.stdout
     assert "--rir_dir" in res.stdout
     assert "--download" in res.stdout
+    assert "--to_shar" in res.stdout
+    assert "--shar_shard_size" in res.stdout
+    assert "--musan_chunk_sec" in res.stdout
+
+
+def test_streaming_shar_rir_and_cutmix_auto_detected_and_bounded(tmp_path):
+    sr = 16000
+    rng = np.random.default_rng(7)
+    _, speech_path, _, _ = _make_synthetic_manifests(tmp_path)
+
+    # Create 4 RIR cuts -> export to Shar (2 shards of 2)
+    rir_cuts = []
+    for i in range(4):
+        rir = np.zeros(int(sr * 0.2), dtype=np.float32)
+        rir[0] = 1.0
+        rir[200 + i * 100] = 0.3
+        wav = _write_wav(str(tmp_path / f"rir_s_{i}.wav"), rir, sr)
+        rir_cuts.append(lhotse.Recording.from_file(wav, recording_id=f"rir_s_{i}").to_cut())
+    rir_shar_dir = str(tmp_path / "rir_shar")
+    rir_info = export_cutset_to_shar(
+        lhotse.CutSet.from_cuts(rir_cuts),
+        rir_shar_dir,
+        shard_size=2,
+        audio_format="flac",
+        sample_rate=sr,
+    )
+    assert rir_info["num_cuts"] == 4
+
+    # Create 1 long noise clip (5.0s) -> chunked into 2.0s windows -> Shar
+    long_noise = _write_wav(str(tmp_path / "long_noise.wav"), rng.normal(0, 0.05, sr * 5), sr)
+    noise_cs = lhotse.CutSet.from_cuts([lhotse.Recording.from_file(long_noise, recording_id="n_long").to_cut()])
+    noise_shar_dir = str(tmp_path / "noise_shar")
+    noise_info = export_cutset_to_shar(
+        noise_cs,
+        noise_shar_dir,
+        shard_size=2,
+        audio_format="flac",
+        sample_rate=sr,
+        chunk_sec=2.0,
+    )
+    assert noise_info["num_cuts"] >= 2
+
+    # Auto-detection must pick StreamingReverbWithRIR & StreamingCutMix with lazy empty buffers
+    transforms = build_lhotse_cut_transforms(
+        sample_rate=sr,
+        rir_recordings_path=rir_shar_dir,
+        rir_prob=1.0,
+        noise_cuts_path=noise_shar_dir,
+        noise_prob=1.0,
+        snr_db_range=(0.0, 15.0),
+        aug_stream_buffer_size=2,
+        aug_stream_refresh_every=1,
+        seed="randomized",
+    )
+    assert isinstance(transforms[0], StreamingReverbWithRIR)
+    assert isinstance(transforms[1], StreamingCutMix)
+    assert transforms[0].stream._buffer == []
+    assert transforms[1].stream._buffer == []
+
+    # Verify multi-worker DataLoader works cleanly with seed="randomized"
+    loader, _ = build_lhotse_dataloader(
+        cuts_path=speech_path,
+        sample_rate=sr,
+        max_duration=30.0,
+        num_buckets=2,
+        shuffle=False,
+        num_workers=1,
+        pin_memory=False,
+        seed=42,
+        cut_transforms=transforms,
+    )
+    batches = list(loader)
+    assert len(batches) >= 1
+    assert torch.isfinite(batches[0]["waveforms"]).all()
+
+    # Verify rolling buffer stays strictly bounded (<= buffer_size=2) across many draws & looping
+    for _ in range(10):
+        c = transforms[0].stream.sample()
+        assert c is not None
+        assert len(transforms[0].stream._buffer) <= 2
+
+    # Verify CLI overrides wire aug_stream_* parameters
+    args = _parse_args([
+        "--preset", "finetune",
+        "--aug_stream_buffer_size", "128",
+        "--aug_stream_refresh_every", "8",
+    ])
+    cfg = _apply_cli_overrides(TrainConfig.finetune(), args)
+    assert cfg.aug_stream_buffer_size == 128
+    assert cfg.aug_stream_refresh_every == 8

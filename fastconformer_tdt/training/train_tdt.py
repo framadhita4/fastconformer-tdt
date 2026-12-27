@@ -223,6 +223,8 @@ def _build_train_loader(
                 lowpass_freq_range=train_cfg.lowpass_freq_range,
                 volume_perturb_prob=train_cfg.volume_perturb_prob,
                 volume_scale_range=train_cfg.volume_scale_range,
+                aug_stream_buffer_size=train_cfg.aug_stream_buffer_size,
+                aug_stream_refresh_every=train_cfg.aug_stream_refresh_every,
                 seed="randomized",
             )
         return build_lhotse_dataloader(
@@ -1081,8 +1083,10 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--numbers_to_words", action=argparse.BooleanOptionalAction, default=None)
 
     # Lhotse-native on-the-fly augmentation arguments
-    p.add_argument("--musan_cuts_path", type=str, default=None, help="Comma-separated Lhotse noise CutSet/RecordingSet manifests for CutMix.")
-    p.add_argument("--rir_recordings_path", type=str, default=None, help="Comma-separated Lhotse RIR RecordingSet/CutSet manifests for ReverbWithImpulseResponse.")
+    p.add_argument("--musan_cuts_path", type=str, default=None, help="Comma-separated Lhotse noise CutSet/RecordingSet manifests or Shar dirs/`hf://` URIs for CutMix.")
+    p.add_argument("--rir_recordings_path", type=str, default=None, help="Comma-separated Lhotse RIR RecordingSet/CutSet manifests or Shar dirs/`hf://` URIs for ReverbWithImpulseResponse.")
+    p.add_argument("--aug_stream_buffer_size", type=int, default=None, help="Fixed rolling buffer size when streaming RIR/noise augmentations from Lhotse Shar.")
+    p.add_argument("--aug_stream_refresh_every", type=int, default=None, help="Replace 1 item in the streaming aug rolling buffer every N draws.")
     p.add_argument("--noise_prob", type=float, default=None)
     p.add_argument("--snr_min", type=float, default=None)
     p.add_argument("--snr_max", type=float, default=None)
@@ -1165,6 +1169,8 @@ def _apply_cli_overrides(train_cfg: TrainConfig, args: argparse.Namespace) -> Tr
         "numbers_to_words": "numbers_to_words",
         "musan_cuts_path": "musan_cuts_path",
         "rir_recordings_path": "rir_recordings_path",
+        "aug_stream_buffer_size": "aug_stream_buffer_size",
+        "aug_stream_refresh_every": "aug_stream_refresh_every",
         "noise_prob": "noise_prob",
         "rir_prob": "rir_prob",
         "rir_early_only": "rir_early_only",

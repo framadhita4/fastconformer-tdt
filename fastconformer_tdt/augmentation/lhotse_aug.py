@@ -4,7 +4,12 @@ import os
 import random
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from fastconformer_tdt.data.lhotse.common import _require_lhotse
+from fastconformer_tdt.data.lhotse.common import (
+    _require_lhotse,
+    _resolve_shar_dirs,
+    is_hf_shar_uri,
+)
+from fastconformer_tdt.data.lhotse.hf_source import resolve_hf_shar_fields
 
 # Default augmentation presets aligned with the FastConformer-TDT fine-tuning recipe.
 DEFAULT_SPEED_FACTORS: Tuple[float, ...] = (0.85, 0.9, 1.0, 1.1, 1.15)
@@ -135,6 +140,277 @@ def _split_paths(path_spec: str) -> List[str]:
     return [p.strip() for p in str(path_spec).split(",") if p.strip()]
 
 
+def _is_shar_spec(path_spec: str) -> bool:
+    """Return True if any comma-separated entry is an `hf://` URI or local Shar directory."""
+    parts = _split_paths(path_spec)
+    return bool(parts) and any(is_hf_shar_uri(p) or os.path.isdir(p) for p in parts)
+
+
+def export_cutset_to_shar(
+    source: Union[str, os.PathLike, Any],
+    output_dir: Union[str, os.PathLike],
+    *,
+    shard_size: int = 500,
+    audio_format: str = "flac",
+    sample_rate: Optional[int] = 16000,
+    chunk_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Export a Lhotse CutSet (or manifest path) to Lhotse Shar shards for low-RAM streaming."""
+    lhotse, _ = _require_lhotse()
+    if shard_size < 1:
+        raise ValueError(f"shard_size must be >= 1, got {shard_size}")
+
+    if isinstance(source, (str, os.PathLike)):
+        cs = lhotse.CutSet.from_file(os.fspath(source))
+    else:
+        cs = source
+
+    if sample_rate is not None:
+        cs = cs.resample(sample_rate)
+
+    if chunk_sec is not None and chunk_sec > 0.0:
+        cs = cs.cut_into_windows(duration=float(chunk_sec))
+
+    out_path = os.fspath(output_dir)
+    os.makedirs(out_path, exist_ok=True)
+    cs = cs.to_eager()
+    cs.to_shar(
+        output_dir=out_path,
+        fields={"recording": str(audio_format)},
+        shard_size=int(shard_size),
+    )
+    return {"output_dir": out_path, "num_cuts": len(cs)}
+
+
+class _RollingCutStream:
+    """Lazy, fixed-size rolling buffer over one or more local or `hf://` Lhotse Shar streams.
+
+    The stream and buffer are created lazily inside the consuming process (DataLoader worker)
+    so nothing is loaded eagerly into main-process RAM or duplicated across `fork()`.
+    """
+
+    def __init__(
+        self,
+        shar_dir: str,
+        *,
+        sample_rate: Optional[int] = 16000,
+        buffer_size: int = 256,
+        refresh_every: int = 4,
+        seed: Union[int, str] = "randomized",
+    ) -> None:
+        if buffer_size < 1:
+            raise ValueError(f"buffer_size must be >= 1, got {buffer_size}")
+        if refresh_every < 1:
+            raise ValueError(f"refresh_every must be >= 1, got {refresh_every}")
+        self.shar_dir = str(shar_dir)
+        self.sample_rate = sample_rate
+        self.buffer_size = int(buffer_size)
+        self.refresh_every = int(refresh_every)
+        self.seed = seed
+
+        self._rng: Optional[random.Random] = None
+        self._iter: Optional[Any] = None
+        self._buffer: List[Any] = []
+        self._exhausted_once: bool = False
+        self._draws: int = 0
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {
+            "shar_dir": self.shar_dir,
+            "sample_rate": self.sample_rate,
+            "buffer_size": self.buffer_size,
+            "refresh_every": self.refresh_every,
+            "seed": self.seed,
+            "_rng": None,
+            "_iter": None,
+            "_buffer": [],
+            "_exhausted_once": False,
+            "_draws": 0,
+        }
+
+    def _ensure_rng(self) -> random.Random:
+        if self._rng is None:
+            from lhotse.dataset.dataloading import resolve_seed
+
+            resolved = resolve_seed(self.seed)
+            self._rng = random.Random(resolved)
+        return self._rng
+
+    def _open_stream(self):
+        lhotse, _ = _require_lhotse()
+        rng = self._ensure_rng()
+        stream_seed = rng.randint(0, 2**31 - 1)
+        locations = _resolve_shar_dirs(self.shar_dir)
+        if not locations:
+            raise FileNotFoundError(f"No Lhotse Shar directory or `hf://` URI found: {self.shar_dir}")
+
+        cut_sets = []
+        for loc in locations:
+            if is_hf_shar_uri(loc):
+                resolved_fields, _ = resolve_hf_shar_fields(loc)
+                cs = lhotse.CutSet.from_shar(
+                    fields=resolved_fields,
+                    split_for_dataloading=False,
+                    shuffle_shards=True,
+                    stateful_shuffle=True,
+                    seed=stream_seed,
+                )
+            else:
+                cs = lhotse.CutSet.from_shar(
+                    in_dir=loc,
+                    split_for_dataloading=False,
+                    shuffle_shards=True,
+                    stateful_shuffle=True,
+                    seed=stream_seed,
+                )
+            cut_sets.append(cs)
+
+        if len(cut_sets) == 1:
+            return iter(cut_sets[0])
+        return iter(lhotse.CutSet.mux(*cut_sets, stop_early=False, seed=stream_seed))
+
+    def _next_cut(self) -> Any:
+        if self._iter is None:
+            self._iter = self._open_stream()
+        try:
+            cut = next(self._iter)
+        except StopIteration:
+            self._exhausted_once = True
+            self._iter = self._open_stream()
+            cut = next(self._iter)
+        if self.sample_rate is not None:
+            cut_sr = int(getattr(cut, "sampling_rate", self.sample_rate) or self.sample_rate)
+            if cut_sr != self.sample_rate:
+                cut = cut.resample(self.sample_rate)
+        return cut
+
+    def _fill_initial(self) -> None:
+        while len(self._buffer) < self.buffer_size and not self._exhausted_once:
+            if self._iter is None:
+                self._iter = self._open_stream()
+            try:
+                cut = next(self._iter)
+            except StopIteration:
+                self._exhausted_once = True
+                break
+            if self.sample_rate is not None:
+                cut_sr = int(getattr(cut, "sampling_rate", self.sample_rate) or self.sample_rate)
+                if cut_sr != self.sample_rate:
+                    cut = cut.resample(self.sample_rate)
+            self._buffer.append(cut)
+        if not self._buffer:
+            raise RuntimeError(f"Streaming augmentation Shar source produced 0 cuts: {self.shar_dir}")
+
+    def sample(self) -> Any:
+        rng = self._ensure_rng()
+        if not self._buffer:
+            self._fill_initial()
+        elif self._draws > 0 and self._draws % self.refresh_every == 0:
+            # Refresh one random slot with the next cut from the looping stream.
+            idx = rng.randrange(len(self._buffer))
+            self._buffer[idx] = self._next_cut()
+        self._draws += 1
+        return rng.choice(self._buffer)
+
+
+class StreamingReverbWithRIR:
+    """Low-RAM streaming RIR reverberation backed by a fixed rolling buffer over Lhotse Shar."""
+
+    def __init__(
+        self,
+        rir_shar_dir: str,
+        *,
+        sample_rate: Optional[int] = 16000,
+        p: float = 0.2,
+        normalize_output: bool = True,
+        early_only: bool = False,
+        preserve_id: bool = True,
+        rir_channels: Sequence[int] = (0,),
+        buffer_size: int = 256,
+        refresh_every: int = 4,
+        seed: Union[int, str] = "randomized",
+    ) -> None:
+        self.p = float(p)
+        self.normalize_output = bool(normalize_output)
+        self.early_only = bool(early_only)
+        self.preserve_id = bool(preserve_id)
+        self.rir_channels = list(rir_channels)
+        self.stream = _RollingCutStream(
+            rir_shar_dir,
+            sample_rate=sample_rate,
+            buffer_size=buffer_size,
+            refresh_every=refresh_every,
+            seed=seed,
+        )
+
+    def __call__(self, cuts: Any) -> Any:
+        lhotse, _ = _require_lhotse()
+        rng = self.stream._ensure_rng()
+        out = []
+        for cut in cuts:
+            if rng.random() <= self.p:
+                rir_cut = self.stream.sample()
+                rir_rec = getattr(rir_cut, "recording", None)
+                cut = cut.reverb_rir(
+                    rir_recording=rir_rec,
+                    normalize_output=self.normalize_output,
+                    early_only=self.early_only,
+                    affix_id=not self.preserve_id,
+                    rir_channels=self.rir_channels,
+                )
+            out.append(cut)
+        return lhotse.CutSet.from_cuts(out)
+
+
+class StreamingCutMix:
+    """Low-RAM streaming additive noise mixing backed by a fixed rolling buffer over Lhotse Shar."""
+
+    def __init__(
+        self,
+        noise_shar_dir: str,
+        *,
+        sample_rate: Optional[int] = 16000,
+        snr: Tuple[float, float] = (0.0, 20.0),
+        p: float = 0.4,
+        random_mix_offset: bool = True,
+        preserve_id: bool = True,
+        buffer_size: int = 256,
+        refresh_every: int = 4,
+        seed: Union[int, str] = "randomized",
+    ) -> None:
+        self.snr = (float(snr[0]), float(snr[1]))
+        self.p = float(p)
+        self.random_mix_offset = bool(random_mix_offset)
+        self.preserve_id = bool(preserve_id)
+        self.stream = _RollingCutStream(
+            noise_shar_dir,
+            sample_rate=sample_rate,
+            buffer_size=buffer_size,
+            refresh_every=refresh_every,
+            seed=seed,
+        )
+
+    def __call__(self, cuts: Any) -> Any:
+        lhotse, _ = _require_lhotse()
+        rng = self.stream._ensure_rng()
+        out = []
+        for cut in cuts:
+            if rng.random() <= self.p:
+                noise_cut = self.stream.sample()
+                mixed = lhotse.CutSet.from_cuts([cut]).mix(
+                    cuts=lhotse.CutSet.from_cuts([noise_cut]),
+                    duration=None,
+                    snr=self.snr,
+                    mix_prob=1.0,
+                    preserve_id="left" if self.preserve_id else None,
+                    seed=rng,
+                    random_mix_offset=self.random_mix_offset,
+                ).to_eager()
+                cut = next(iter(mixed))
+            out.append(cut)
+        return lhotse.CutSet.from_cuts(out)
+
+
 def load_lhotse_noise_cuts(
     path_spec: str,
     sample_rate: int = 16000,
@@ -196,14 +472,20 @@ def build_lhotse_cut_transforms(
     lowpass_freq_range: Tuple[float, float] = DEFAULT_LOWPASS_FREQ_RANGE,
     volume_perturb_prob: float = 0.0,
     volume_scale_range: Tuple[float, float] = DEFAULT_VOLUME_SCALE_RANGE,
+    aug_stream_buffer_size: int = 256,
+    aug_stream_refresh_every: int = 4,
     seed: Union[int, str] = "randomized",
 ) -> List[Callable[[Any], Any]]:
     """Build ordered list of native Lhotse `cut_transforms` for on-the-fly ASR augmentation.
 
+    When `rir_recordings_path` or `noise_cuts_path` points to a local Shar directory or
+    `hf://` URI, uses lazy fixed-buffer streaming transforms (`StreamingReverbWithRIR` /
+    `StreamingCutMix`) to keep RAM usage bounded across DataLoader workers.
+
     Order:
         1. `PerturbSpeed` (updates durations & supervision timestamps before mixing/reverb)
-        2. `ReverbWithImpulseResponse` (uses SLR28 RIRs, or Lhotse `FastRandomRIRGenerator` when None)
-        3. `CutMix` (additive noise from MUSAN/etc., `pad_to_longest=False`)
+        2. `ReverbWithImpulseResponse` / `StreamingReverbWithRIR`
+        3. `CutMix` / `StreamingCutMix` (additive noise from MUSAN/etc., `pad_to_longest=False`)
         4. `LowpassUsingResampling` (lightweight mic/bandwidth simulation)
         5. `PerturbVolume` (optional gain jitter)
     """
@@ -233,38 +515,70 @@ def build_lhotse_cut_transforms(
         )
 
     if rir_prob > 0.0:
-        if rir_recordings is None and rir_recordings_path:
-            rir_recordings = load_lhotse_rir_recordings(
-                rir_recordings_path, sample_rate=sample_rate
+        if rir_recordings is None and rir_recordings_path and _is_shar_spec(rir_recordings_path):
+            rir_seed = (seed + 1) if isinstance(seed, int) else seed
+            transforms.append(
+                StreamingReverbWithRIR(
+                    rir_recordings_path,
+                    sample_rate=sample_rate,
+                    p=float(rir_prob),
+                    normalize_output=True,
+                    early_only=bool(rir_early_only),
+                    preserve_id=True,
+                    buffer_size=aug_stream_buffer_size,
+                    refresh_every=aug_stream_refresh_every,
+                    seed=rir_seed,
+                )
             )
-        rng_rir = random.Random(seed + 1) if isinstance(seed, int) else None
-        transforms.append(
-            ReverbWithImpulseResponse(
-                rir_recordings=rir_recordings,
-                p=float(rir_prob),
-                normalize_output=True,
-                early_only=bool(rir_early_only),
-                randgen=rng_rir,
-                preserve_id=True,
+        else:
+            if rir_recordings is None and rir_recordings_path:
+                rir_recordings = load_lhotse_rir_recordings(
+                    rir_recordings_path, sample_rate=sample_rate
+                )
+            rng_rir = random.Random(seed + 1) if isinstance(seed, int) else None
+            transforms.append(
+                ReverbWithImpulseResponse(
+                    rir_recordings=rir_recordings,
+                    p=float(rir_prob),
+                    normalize_output=True,
+                    early_only=bool(rir_early_only),
+                    randgen=rng_rir,
+                    preserve_id=True,
+                )
             )
-        )
 
     if noise_prob > 0.0:
-        if noise_cuts is None and noise_cuts_path:
-            noise_cuts = load_lhotse_noise_cuts(noise_cuts_path, sample_rate=sample_rate)
-        if noise_cuts is not None and len(noise_cuts) > 0:
+        if noise_cuts is None and noise_cuts_path and _is_shar_spec(noise_cuts_path):
             mix_seed = (seed + 2) if isinstance(seed, int) else seed
             transforms.append(
-                CutMix(
-                    cuts=noise_cuts,
+                StreamingCutMix(
+                    noise_cuts_path,
+                    sample_rate=sample_rate,
                     snr=(float(snr_db_range[0]), float(snr_db_range[1])),
                     p=float(noise_prob),
-                    pad_to_longest=False,
                     random_mix_offset=True,
                     preserve_id=True,
+                    buffer_size=aug_stream_buffer_size,
+                    refresh_every=aug_stream_refresh_every,
                     seed=mix_seed,
                 )
             )
+        else:
+            if noise_cuts is None and noise_cuts_path:
+                noise_cuts = load_lhotse_noise_cuts(noise_cuts_path, sample_rate=sample_rate)
+            if noise_cuts is not None and len(noise_cuts) > 0:
+                mix_seed = (seed + 2) if isinstance(seed, int) else seed
+                transforms.append(
+                    CutMix(
+                        cuts=noise_cuts,
+                        snr=(float(snr_db_range[0]), float(snr_db_range[1])),
+                        p=float(noise_prob),
+                        pad_to_longest=False,
+                        random_mix_offset=True,
+                        preserve_id=True,
+                        seed=mix_seed,
+                    )
+                )
 
     if lowpass_prob > 0.0:
         lp_seed = (seed + 3) if isinstance(seed, int) else seed

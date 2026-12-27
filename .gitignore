@@ -31,5 +31,4 @@ inference*.py
 simak-asr-48m-tdt
 checkpoints
 error_analysis
-
-docs/paper_draft.md
+draft

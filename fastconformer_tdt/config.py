@@ -226,6 +226,8 @@ class TrainConfig:
     lowpass_freq_range: Tuple[float, float] = (3500.0, 6000.0)
     volume_perturb_prob: float = 0.0
     volume_scale_range: Tuple[float, float] = (0.5, 1.5)
+    aug_stream_buffer_size: int = 256
+    aug_stream_refresh_every: int = 4
 
     # Gate / overfit settings
     overfit_steps: int = 500
