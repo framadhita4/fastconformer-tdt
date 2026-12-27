@@ -316,11 +316,22 @@ def build_lhotse_dataloader(
         numbers_to_words=numbers_to_words,
         cut_transforms=cut_transforms,
     )
+    worker_init_fn = None
+    if num_workers > 0:
+        from lhotse.dataset.dataloading import make_worker_init_fn
+
+        worker_init_fn = make_worker_init_fn(
+            rank=rank,
+            world_size=max(1, world_size),
+            set_different_node_and_worker_seeds=True,
+            seed=int(seed),
+        )
     loader = DataLoader(
         dataset,
         sampler=sampler,
         batch_size=None,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        worker_init_fn=worker_init_fn,
     )
     return loader, sampler

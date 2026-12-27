@@ -159,6 +159,36 @@ def test_build_lhotse_dataloader_with_cut_transforms(tmp_path):
     assert torch.isfinite(batches[0]["waveforms"]).all()
 
 
+def test_build_lhotse_dataloader_multiprocess_randomized_seed(tmp_path):
+    _, speech_path, noise_manifest, rir_manifest = _make_synthetic_manifests(tmp_path)
+    transforms = build_lhotse_cut_transforms(
+        sample_rate=16000,
+        noise_cuts_path=noise_manifest,
+        noise_prob=1.0,
+        snr_db_range=(0.0, 15.0),
+        rir_recordings_path=rir_manifest,
+        rir_prob=0.5,
+        speed_perturb_prob=0.5,
+        lowpass_prob=1.0,
+        seed="randomized",
+    )
+    loader, _ = build_lhotse_dataloader(
+        cuts_path=speech_path,
+        sample_rate=16000,
+        max_duration=30.0,
+        num_buckets=2,
+        shuffle=False,
+        num_workers=1,
+        pin_memory=False,
+        seed=42,
+        cut_transforms=transforms,
+    )
+    assert loader.worker_init_fn is not None
+    batches = list(loader)
+    assert len(batches) >= 1
+    assert torch.isfinite(batches[0]["waveforms"]).all()
+
+
 def test_finetune_preset_and_cli_overrides():
     cfg = TrainConfig.finetune()
     assert cfg.optimizer_type == "adamw"
